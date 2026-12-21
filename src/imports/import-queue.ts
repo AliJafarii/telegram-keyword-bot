@@ -100,12 +100,15 @@ export class ImportQueue {
           });
           return true;
         }
-        this.defer(row.id, failureTime() + (delay || 60000), message);
+        const isFlood = /FLOOD|SLOWMODE_WAIT|TOO_MANY_REQUESTS/i.test(message);
+        this.defer(row.id, failureTime() + (delay || 60000), message, isFlood);
         return true;
       }
+      const resultError = String(result?.error || result?.status || '');
       const delay = retryDelay(result?.error || (result?.status === 'flood_wait' ? 'FLOOD_WAIT' : ''));
       if (delay !== null) {
-        this.defer(row.id, failureTime() + delay, String(result?.error || result?.status));
+        const isFlood = result?.status === 'flood_wait' || /FLOOD|SLOWMODE_WAIT|TOO_MANY_REQUESTS/i.test(resultError);
+        this.defer(row.id, failureTime() + delay, resultError, isFlood);
         return true;
       }
       this.transaction(() => {
@@ -119,8 +122,12 @@ export class ImportQueue {
       release();
     }
   }
-  private defer(id: number, due: number, message: string): void {
+  private defer(id: number, due: number, message: string, deferJobPending = false): void {
     this.transaction(() => {
+      if (deferJobPending) {
+        this.db.prepare(`UPDATE items SET due=CASE WHEN due<? THEN ? ELSE due END
+          WHERE state='pending' AND id<>? AND job=(SELECT job FROM items WHERE id=?)`).run(due, due, id, id);
+      }
       this.db.prepare('UPDATE items SET due=?,attempts=attempts+1 WHERE id=?').run(due, id);
       this.db.prepare('UPDATE jobs SET error=? WHERE id=(SELECT job FROM items WHERE id=?)').run(message.slice(0, 2000), id);
     });

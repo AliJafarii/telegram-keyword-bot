@@ -1799,7 +1799,9 @@ export class SearchService {
           const errAny = result.err as any;
           if (errAny?.code === 420 && typeof errAny?.seconds === 'number' && errAny.seconds > 0) {
             const floodMs = (errAny.seconds + 5) * 1000;
-            this.apiRateLimiter.updateInterval(floodMs);
+            if (typeof (this.apiRateLimiter as any)?.updateInterval === 'function') {
+              this.apiRateLimiter.updateInterval(floodMs);
+            }
           }
           finish(() => reject(result.err));
         }
