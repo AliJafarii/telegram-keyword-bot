@@ -901,11 +901,21 @@ async function importDirectQids(
   }
 }
 
+function resolveWikimediaTimeoutMs(fallback: number): number {
+  const raw = process.env.WIKIMEDIA_TIMEOUT_MS;
+  if (!raw) return fallback;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return Math.floor(parsed);
+}
+
 async function runCatalogImport(
   options: CliOptions,
   stats: RunStats
 ): Promise<RunStats> {
-  const source = new WikimediaSource();
+  const source = new WikimediaSource({
+    timeoutMs: resolveWikimediaTimeoutMs(120_000)
+  });
   let dataSource: DataSource | null = null;
 
   if (!options.dryRun) {

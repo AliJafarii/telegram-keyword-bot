@@ -194,6 +194,15 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function parsePositiveInt(value: string | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  const trimmed = value.trim();
+  if (!trimmed) return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return Math.floor(parsed);
+}
+
 function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
@@ -391,7 +400,7 @@ export class WikimediaSource {
   private readonly userAgent: string;
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
-  private readonly retryBaseMs: number;
+  private readonly retryBaseMs: number | undefined;
   private readonly fetchImpl: (input: string, init?: RequestInit) => Promise<Response>;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
@@ -401,9 +410,11 @@ export class WikimediaSource {
 
   constructor(options: WikimediaSourceOptions = {}) {
     this.userAgent = options.userAgent ?? DEFAULT_USER_AGENT;
-    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.timeoutMs =
+      options.timeoutMs ??
+      parsePositiveInt(process.env.WIKIMEDIA_TIMEOUT_MS, 60_000);
     this.maxRetries = options.maxRetries ?? 5;
-    this.retryBaseMs = options.retryBaseMs ?? 500;
+    this.retryBaseMs = options.retryBaseMs;
     this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
     this.sleep = options.sleep ?? defaultSleep;
     this.now = options.now ?? (() => Date.now());
@@ -645,26 +656,53 @@ LIMIT ${limit}`;
 
       for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(() => {
+            controller.abort();
+            const timeoutError = new Error(
+              `Request timed out after ${this.timeoutMs}ms for ${url}`,
+            );
+            timeoutError.name = "AbortError";
+            reject(timeoutError);
+          }, this.timeoutMs);
+        });
+
         try {
-          const response = await this.fetchImpl(url, {
-            method: "GET",
-            headers: {
-              "User-Agent": this.userAgent,
-              Accept:
-                bucket === "wdqs"
-                  ? "application/sparql-results+json, application/json"
-                  : "application/json",
-            },
-            signal: controller.signal,
-          });
+          const response = await Promise.race([
+            this.fetchImpl(url, {
+              method: "GET",
+              headers: {
+                "User-Agent": this.userAgent,
+                Accept:
+                  bucket === "wdqs"
+                    ? "application/sparql-results+json, application/json"
+                    : "application/json",
+              },
+              signal: controller.signal,
+            }),
+            timeoutPromise,
+          ]);
 
           if (response.ok) {
-            return (await response.json()) as T;
+            return (await Promise.race([
+              response.json() as Promise<T>,
+              timeoutPromise,
+            ])) as T;
+          }
+
+          try {
+            await response.body?.cancel();
+          } catch {
+            // Ignore errors while discarding an error response body.
+          }
+          if (timeoutHandle !== undefined) {
+            clearTimeout(timeoutHandle);
+            timeoutHandle = undefined;
           }
 
           const retryAfterMs = parseRetryAfter(
-            response.headers.get("retry-after"),
+            response.headers?.get("retry-after") ?? null,
             this.now(),
           );
           const error = new HttpError(response.status, url, retryAfterMs);
@@ -687,9 +725,9 @@ LIMIT ${limit}`;
 
           lastError = error;
           if (attempt === this.maxRetries) throw error;
-          await this.sleep(Math.min(30_000, this.retryBaseMs * 2 ** attempt));
+          await this.sleep(this.retryDelayMs(bucket, attempt, 0, null));
         } finally {
-          clearTimeout(timeout);
+          if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
         }
       }
 
@@ -700,19 +738,20 @@ LIMIT ${limit}`;
   }
 
   private retryDelayMs(
-    bucket: FetchBucket,
+    _bucket: FetchBucket,
     attempt: number,
-    status: number,
+    _status: number,
     retryAfterMs: number | null,
   ): number {
     const maxWait = 300_000;
     if (retryAfterMs !== null) {
       return Math.max(0, retryAfterMs);
     }
-    if (bucket === "wdqs" && status === 429) {
-      return 120_000;
+    if (this.retryBaseMs !== undefined) {
+      return Math.min(maxWait, this.retryBaseMs * 2 ** attempt);
     }
-    return Math.min(maxWait, this.retryBaseMs * 2 ** attempt);
+    const defaultBackoffMs = [2_000, 5_000, 10_000, 20_000, 30_000];
+    return defaultBackoffMs[Math.min(attempt, defaultBackoffMs.length - 1)];
   }
 
   private async schedule<T>(bucket: FetchBucket, task: () => Promise<T>): Promise<T> {

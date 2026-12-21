@@ -194,6 +194,94 @@ test('retry gives up after maxRetries and does not retry non-retryable status', 
   assert.deepEqual(badSleeps, []);
 });
 
+test('constructor defaults timeout from WIKIMEDIA_TIMEOUT_MS else 60000', () => {
+  const previous = process.env.WIKIMEDIA_TIMEOUT_MS;
+  try {
+    delete process.env.WIKIMEDIA_TIMEOUT_MS;
+    const { source: defaultSource } = makeSource(async () =>
+      jsonResponse(200, { results: { bindings: [] } })
+    );
+    assert.equal(defaultSource.timeoutMs, 60000);
+
+    process.env.WIKIMEDIA_TIMEOUT_MS = '123456';
+    const { source: envSource } = makeSource(async () =>
+      jsonResponse(200, { results: { bindings: [] } })
+    );
+    assert.equal(envSource.timeoutMs, 123456);
+
+    process.env.WIKIMEDIA_TIMEOUT_MS = 'not-a-number';
+    const { source: invalidEnvSource } = makeSource(async () =>
+      jsonResponse(200, { results: { bindings: [] } })
+    );
+    assert.equal(invalidEnvSource.timeoutMs, 60000);
+  } finally {
+    if (previous === undefined) delete process.env.WIKIMEDIA_TIMEOUT_MS;
+    else process.env.WIKIMEDIA_TIMEOUT_MS = previous;
+  }
+});
+
+test('retries 500/502/503/504 including non-JSON 502 bodies', async () => {
+  const calls = [];
+  const responses = [
+    () => jsonResponse(429, { error: 'slow down' }, { 'retry-after': '1' }),
+    () => jsonResponse(500, { error: 'server error' }),
+    () => new Response('<html>Bad Gateway</html>', {
+      status: 502,
+      headers: { 'content-type': 'text/html' }
+    }),
+    () => jsonResponse(503, { error: 'unavailable' }),
+    () => jsonResponse(504, { error: 'gateway timeout' }),
+    () => jsonResponse(200, { results: { bindings: [] } })
+  ];
+  const { source, sleeps } = makeSource(
+    async () => {
+      calls.push(1);
+      return responses[calls.length - 1]();
+    },
+    { maxRetries: 5 }
+  );
+
+  assert.deepEqual(await source.page('iran', 0, 1), []);
+  assert.equal(calls.length, 6);
+  assert.deepEqual(sleeps, [1000, 20, 40, 80, 160]);
+
+  let failedCalls = 0;
+  const { source: failingSource } = makeSource(
+    async () => {
+      failedCalls += 1;
+      return new Response('Bad Gateway', { status: 502 });
+    },
+    { maxRetries: 3 }
+  );
+  await assert.rejects(
+    () => failingSource.page('iran', 0, 1),
+    (error) => error.status === 502 && /HTTP 502/.test(error.message)
+  );
+  assert.equal(failedCalls, 4);
+});
+
+test('timeout/AbortError is retried with default exponential backoff and final failure throws', async () => {
+  let calls = 0;
+  const { source, sleeps } = makeSource(
+    async () => {
+      calls += 1;
+      return new Promise(() => {});
+    },
+    {
+      timeoutMs: 5,
+      maxRetries: 3,
+      retryBaseMs: undefined
+    }
+  );
+
+  await assert.rejects(
+    () => source.page('iran', 0, 1),
+    (error) => error && error.name === 'AbortError'
+  );
+  assert.equal(calls, 4);
+  assert.deepEqual(sleeps, [2000, 5000, 10000]);
+});
+
 test('works maps Wikidata labels, aliases, claims, sitelinks and TMDB source', async () => {
   const calls = [];
   const entities = {
