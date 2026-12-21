@@ -67,8 +67,10 @@ export interface TrendingRunResult {
   guardRejected: number;
   markerRejected: number;
   trendUnannouncedRejected: number;
+  droppedGenericWorks: number;
   collapsedTitles: number;
   collapsedWorks: number;
+  collapsedGenericWorks: number;
   budgetMs: number;
   elapsedMs: number;
   timedOut: boolean;
@@ -604,8 +606,10 @@ export async function buildTrendingSnapshot(options: BuildTrendingOptions): Prom
     guardRejected: aggregateStats.guardRejected,
     markerRejected: aggregateStats.markerRejected,
     trendUnannouncedRejected: aggregateStats.trendUnannouncedRejected,
+    droppedGenericWorks: aggregateStats.droppedGenericWorks,
     collapsedTitles: aggregateStats.ambiguousTitles,
     collapsedWorks: aggregateStats.collapsedWorks,
+    collapsedGenericWorks: aggregateStats.collapsedGenericWorks,
     budgetMs,
     elapsedMs: Date.now() - startedAt,
     timedOut,

@@ -279,8 +279,10 @@ export class TrendingService implements OnModuleDestroy {
       guardRejected: result.guardRejected,
       markerRejected: result.markerRejected,
       trendUnannouncedRejected: result.trendUnannouncedRejected,
+      droppedGenericWorks: result.droppedGenericWorks,
       collapsedTitles: result.collapsedTitles,
       collapsedWorks: result.collapsedWorks,
+      collapsedGenericWorks: result.collapsedGenericWorks,
       timedOut: result.timedOut,
       elapsedMs: result.elapsedMs
     });

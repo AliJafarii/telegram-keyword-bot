@@ -1,5 +1,5 @@
 import { normalizeFa } from './persian-text';
-import { evaluateTitleSpecificity, hasTrendingTitleAnnouncement, workPrimaryTitle } from '../catalog/title-specificity';
+import { evaluateTitleSpecificity, hasTrendingTitleAnnouncement, isGenericTitle, workPrimaryTitle } from '../catalog/title-specificity';
 
 export const TRENDING_RECENT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 export const TRENDING_SNAPSHOT_TTL_MS = 3 * 60 * 60 * 1000;
@@ -124,7 +124,9 @@ export interface TrendingAggregateStats {
   guardRejected: number;
   markerRejected: number;
   trendUnannouncedRejected: number;
+  droppedGenericWorks: number;
   collapsedWorks: number;
+  collapsedGenericWorks: number;
   ambiguousTitles: number;
 }
 
@@ -404,9 +406,13 @@ export function aggregateTrendingMessagesWithStats(
     guardRejected: 0,
     markerRejected: 0,
     trendUnannouncedRejected: 0,
+    droppedGenericWorks: 0,
     collapsedWorks: 0,
+    collapsedGenericWorks: 0,
     ambiguousTitles: 0
   };
+  const matchedGenericWorkIds = new Set<string>();
+  const acceptedWorkIds = new Set<string>();
 
   const states = new Map<string, {
     channels: Set<string>;
@@ -427,10 +433,12 @@ export function aggregateTrendingMessagesWithStats(
 
     const matchedWorkIds = matchTrendingMessage(dictionary, message.text);
     if (!matchedWorkIds.length) continue;
-    const acceptedWorkIds: string[] = [];
+    const messageAcceptedWorkIds: string[] = [];
     for (const workId of matchedWorkIds) {
       const work = dictionary.works.get(workId);
       if (!work) continue;
+      const generic = isGenericTitle(workPrimaryTitle(work));
+      if (generic) matchedGenericWorkIds.add(workId);
       const specificity = evaluateTitleSpecificity(work, message.text);
       if (!specificity.passes) {
         if (specificity.rejectionReason === 'marker') {
@@ -448,14 +456,15 @@ export function aggregateTrendingMessagesWithStats(
         stats.trendUnannouncedRejected += 1;
         continue;
       }
-      acceptedWorkIds.push(workId);
+      acceptedWorkIds.add(workId);
+      messageAcceptedWorkIds.push(workId);
     }
-    if (!acceptedWorkIds.length) continue;
+    if (!messageAcceptedWorkIds.length) continue;
     const dateMs = Number(message.dateMs);
     const recent = isRecentTrendingMessage(dateMs, now, recentWindowMs);
     const link = cleanText(message.messageLink);
 
-    for (const workId of acceptedWorkIds) {
+    for (const workId of messageAcceptedWorkIds) {
       const work = dictionary.works.get(workId);
       if (!work) continue;
       let state = states.get(workId);
@@ -529,6 +538,10 @@ export function aggregateTrendingMessagesWithStats(
     }
   }
 
+  for (const workId of matchedGenericWorkIds) {
+    if (!acceptedWorkIds.has(workId)) stats.droppedGenericWorks += 1;
+  }
+
   const out: TrendingAggregate[] = [];
   for (const group of grouped.values()) {
     const channelCount = group.channels.size;
@@ -537,7 +550,11 @@ export function aggregateTrendingMessagesWithStats(
     const ambiguousTitle = group.workIds.size > 1;
     if (ambiguousTitle) {
       stats.ambiguousTitles += 1;
-      stats.collapsedWorks += group.workIds.size - 1;
+      const collapsedCount = group.workIds.size - 1;
+      stats.collapsedWorks += collapsedCount;
+      if (isGenericTitle(workPrimaryTitle(group.work))) {
+        stats.collapsedGenericWorks += collapsedCount;
+      }
     }
     out.push({
       workId: group.workId,

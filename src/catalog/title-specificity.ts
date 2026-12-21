@@ -3,9 +3,25 @@ import { PERSIAN_COMMON_WORDS } from './persian-common-words';
 
 export const COMMON_PERSIAN_TITLE_WORDS: ReadonlySet<string> = PERSIAN_COMMON_WORDS;
 
+export const CURATED_PERSIAN_TITLE_WORDS: ReadonlySet<string> = new Set([
+  'زندگی', 'دو', 'عشق', 'خانه', 'راه', 'آب', 'آتش', 'جنگ',
+  'دریا', 'ماه', 'خورشید', 'شب', 'روز', 'پدر', 'مادر', 'دوست',
+  'دل', 'خون', 'مرگ', 'مرد', 'زن', 'بچه', 'شهر', 'روستا',
+  'سفر', 'بازی', 'داستان', 'راز', 'رویا', 'انتظار', 'جدایی',
+  'غم', 'شادی', 'ترس', 'امید', 'آرزو', 'تنهایی', 'سکوت', 'اشک', 'لبخند'
+].map((word) => normalizeFa(word)).filter(Boolean));
+
+export const CURATED_COMMON_TITLE_WORDS: ReadonlySet<string> = CURATED_PERSIAN_TITLE_WORDS;
+
 const PRESERVED_PROPER_TITLES: ReadonlySet<string> = new Set([
-  normalizeFa('شاهزاده روم')
-]);
+  'شاهزاده روم',
+  'مرد عنکبوتی',
+  'مرد آهنی',
+  'مرد مورچه‌ای',
+  'پدر خوانده',
+  'خانه کاغذی',
+  'شهر اشباح'
+].map((title) => normalizeFa(title)).filter(Boolean));
 
 export const MEDIA_CUE_PHRASES: readonly string[] = [
   'فیلم', 'سریال', 'انیمیشن', 'انیمه', 'کارتون', 'برنامه', 'شو',
@@ -51,9 +67,12 @@ export function isGenericTitle(title: unknown): boolean {
   if (!normalized) return true;
   if (PRESERVED_PROPER_TITLES.has(normalized)) return false;
   const tokens = normalized.split(' ').filter(Boolean);
-  if (tokens.length === 1) return PERSIAN_COMMON_WORDS.has(tokens[0]);
+  if (tokens.length === 1) {
+    return PERSIAN_COMMON_WORDS.has(tokens[0]) || CURATED_PERSIAN_TITLE_WORDS.has(tokens[0]);
+  }
   if (tokens.length === 2) {
-    return tokens.every((token) => PERSIAN_COMMON_WORDS.has(token));
+    return tokens.every((token) => PERSIAN_COMMON_WORDS.has(token))
+      || tokens.some((token) => CURATED_PERSIAN_TITLE_WORDS.has(token));
   }
   return false;
 }
@@ -67,17 +86,18 @@ export function hasMediaCue(messageText: unknown, year?: unknown): boolean {
   const normalized = normalizeFa(messageText);
   if (!normalized) return false;
   const tokens = normalized.split(' ').filter(Boolean);
-  const padded = ` ${normalized} `;
 
   for (const cue of MEDIA_CUE_PHRASES) {
     if (!cue) continue;
-    if (cue.includes(' ')) {
-      if (padded.includes(` ${cue} `)) return true;
+    const cueTokens = cue.split(' ').filter(Boolean);
+    if (!cueTokens.length) continue;
+    if (cueTokens.length > 1) {
+      for (let index = 0; index + cueTokens.length <= tokens.length; index += 1) {
+        if (cueTokens.every((cueToken, offset) => tokens[index + offset] === cueToken)) return true;
+      }
       continue;
     }
-    if (tokens.some((token) => token === cue || (cue.length >= 3 && token.startsWith(cue)))) {
-      return true;
-    }
+    if (tokens.includes(cueTokens[0])) return true;
   }
 
   if (year !== null && year !== undefined && String(year).trim() !== '') {
