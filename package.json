@@ -16,9 +16,13 @@
     "db:copy-sqlite-to-postgres": "node scripts/copy-sqlite-to-postgres.js",
     "db:cleanup": "ENV_FILE=.env.production ts-node -r tsconfig-paths/register src/database/cleanup-schema.ts",
     "db:reset": "ENV_FILE=.env.production ts-node -r tsconfig-paths/register src/database/reset-schema.ts",
+    "catalog:migrate": "ts-node src/database/migrate-catalog.ts",
+    "catalog:import": "ts-node scripts/catalog-import.ts",
     "session:generate": "ENV_FILE=.env.production ts-node -r tsconfig-paths/register src/tools/generate-session.ts",
     "deep:invite-search": "ENV_FILE=.env.production ts-node -r tsconfig-paths/register src/tools/deep-invite-search.ts",
-    "telegram:import-links": "ENV_FILE=.env.production ts-node -r tsconfig-paths/register src/tools/import-telegram-links.ts"
+    "telegram:import-links": "ENV_FILE=.env.production ts-node -r tsconfig-paths/register src/tools/import-telegram-links.ts",
+    "channel-pool:report": "ts-node scripts/channel-pool-report.ts",
+    "trending:build": "ts-node scripts/build-trending.ts"
   },
   "dependencies": {
     "@nestjs/common": "^11.1.21",
@@ -31,6 +35,7 @@
     "oracledb": "^6.5.0",
     "pg": "^8.21.0",
     "prompt-sync": "^4.2.0",
+    "puppeteer-core": "^23.11.1",
     "qrcode": "^1.5.4",
     "redis": "^4.7.1",
     "reflect-metadata": "^0.2.2",

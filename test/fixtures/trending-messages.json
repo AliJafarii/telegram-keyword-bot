@@ -1,0 +1,75 @@
+{
+  "now": "2026-12-21T12:00:00.000Z",
+  "messages": [
+    {
+      "channelKey": "anim_spam",
+      "messageId": 1,
+      "text": "دانلود شاهزاده روم 2015",
+      "dateMs": 1797854400000,
+      "messageLink": "https://t.me/anim_spam/1"
+    },
+    {
+      "channelKey": "anim_spam",
+      "messageId": 2,
+      "text": "«شاهزادهروم» با کیفیت",
+      "dateMs": 1797854460000,
+      "messageLink": "https://t.me/anim_spam/2"
+    },
+    {
+      "channelKey": "anim_spam",
+      "messageId": 3,
+      "text": "«شازده روم»",
+      "dateMs": 1797854520000,
+      "messageLink": "https://t.me/anim_spam/3"
+    },
+    {
+      "channelKey": "anim_spam",
+      "messageId": 4,
+      "text": "شاهزاده رومه",
+      "dateMs": 1797854580000,
+      "messageLink": "https://t.me/anim_spam/4"
+    },
+    {
+      "channelKey": "movie_one",
+      "messageId": 10,
+      "text": "فیلم «پاندورا»",
+      "dateMs": 1797854640000,
+      "messageLink": "https://t.me/movie_one/10"
+    },
+    {
+      "channelKey": "movie_two",
+      "messageId": 11,
+      "text": "دانلود «پاندورا»",
+      "dateMs": 1797854700000,
+      "messageLink": "https://t.me/movie_two/11"
+    },
+    {
+      "channelKey": "movie_three",
+      "messageId": 12,
+      "text": "«پاندورا» دوبله",
+      "dateMs": 1797854760000,
+      "messageLink": "https://t.me/movie_three/12"
+    },
+    {
+      "channelKey": "movie_four",
+      "messageId": 13,
+      "text": "«پاندورا»",
+      "dateMs": 1797854820000,
+      "messageLink": "https://t.me/movie_four/13"
+    },
+    {
+      "channelKey": "movie_two",
+      "messageId": 11,
+      "text": "«پاندورا»",
+      "dateMs": 1797854700000,
+      "messageLink": "https://t.me/movie_two/11"
+    },
+    {
+      "channelKey": "promo_channel",
+      "messageId": 14,
+      "text": "«پاندورا»",
+      "dateMs": 1797854880000,
+      "messageLink": "https://t.me/promo_bot?start=promo"
+    }
+  ]
+}

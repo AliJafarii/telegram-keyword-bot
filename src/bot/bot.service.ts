@@ -1,20 +1,37 @@
+import '../imports/excel-utf8';
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Markup, Telegraf } from 'telegraf';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { execFile } from 'child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
-import { basename, extname, join } from 'path';
+import { execFile, ExecException } from 'child_process';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'fs/promises';
+import { ImportQueue, QueueItem } from '../imports/import-queue';
+import { ImportRunner } from '../imports/import-runner';
+import { createImportClient, processQueuedLink } from '../tools/import-telegram-links';
+import { basename, extname, join, resolve } from 'path';
 import { tmpdir } from 'os';
 import { promisify } from 'util';
 import ExcelJS from 'exceljs';
+import {extractShotLinks, parseShotLink, ShotService} from '../shot/shot.service';
+import {KeywordCrawlerService} from '../crawl/keyword-crawler.service';
+import {exportCrawlExcel} from '../crawl/crawl-export';
+import { TelegramClient } from 'telegram';
+import { StringSession } from 'telegram/sessions';
 import { LoggerService } from '../common/logger.service';
 import { KeywordCrawlResultDto, SearchService } from '../search/search.service';
+import { TrendingService } from '../search/trending.service';
+import { resolveOwnerTelegramId, isOwnerPrivateCommandContext, isOwnerPrivateCallbackContext } from './owner';
 import { UserEntity } from '../entities/user.entity';
 import { SearchEntity } from '../entities/search.entity';
 import { RedisStoreService } from '../storage/redis-store.service';
+import {
+  formatAmbiguousOptions,
+  formatCrawlResultSummary,
+  formatNoVerifiedMatchesMessage,
+  formatTrendingReply
+} from './result-text';
 
 const execFileAsync = promisify(execFile);
 
@@ -89,14 +106,27 @@ interface LinkImportPayload {
   generatedAt?: string;
   dryRun?: boolean;
   inputLinks?: number;
+  processedInputLinks?: number;
   results?: LinkImportResult[];
+  complete?: boolean;
+  stopReason?: string;
+  elapsedMs?: number;
 }
 
-type ChatInputMode = 'keyword' | 'excel' | 'links';
+type ChatInputMode = 'keyword' | 'excel' | 'links' | 'shot' | 'crawl' | 'crawlfile';
+
+interface LinkImportExecError extends ExecException {
+  stdout?: string;
+  stderr?: string;
+}
 
 @Injectable()
 export class BotService implements OnModuleInit, OnModuleDestroy {
   private readonly bot: Telegraf;
+  private readonly importRoot = resolve(process.env.IMPORT_DATA_DIR || 'data/imports');
+  private readonly importQueue = new ImportQueue(join(this.importRoot, 'queue.sqlite'), undefined, 4);
+  private importRunner?: ImportRunner;
+  private importClient?: Awaited<ReturnType<typeof createImportClient>>;
   private readonly maxMessageLen = 4000;
   private readonly runningChats = new Set<number>();
   private readonly inMemoryResults = new Map<string, InMemorySearchResult>();
@@ -106,17 +136,25 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
   private readonly menuSearchOneKeyword = 'جستجوی یک کلمه';
   private readonly menuImportExcel = 'ارسال فایل اکسل';
   private readonly menuImportLinks = 'اضافه کردن لینک‌ها';
+  private readonly menuMessageShot = 'اسکرین شات پیام';
+  private readonly menuCrawlKeyword = 'کرال کلیدواژه';
+  private readonly menuCrawlFile = 'کرال از فایل اکسل';
+  private readonly menuTrend = 'ترند کانال ها';
   private botLaunchLoop?: Promise<void>;
   private botLaunchAttempts = 0;
   private botShutdownRequested = false;
   private readonly mainMenuKeyboard = Markup.keyboard(
-    [[this.menuSearchOneKeyword], [this.menuImportExcel], [this.menuImportLinks]]
+    [[this.menuSearchOneKeyword], [this.menuCrawlKeyword], [this.menuCrawlFile], [this.menuTrend], [this.menuImportExcel], [this.menuImportLinks], [this.menuMessageShot]]
   ).resize();
+  private readonly shotService: ShotService;
+  private readonly crawler: KeywordCrawlerService;
+  private shotClient?: TelegramClient;
 
   constructor(
     private readonly config: ConfigService,
     private readonly logger: LoggerService,
     private readonly searchService: SearchService,
+    private readonly trendingService: TrendingService,
     private readonly redisStore: RedisStoreService,
     @InjectRepository(UserEntity) private readonly userRepo: Repository<UserEntity>,
     @InjectRepository(SearchEntity) private readonly searchRepo: Repository<SearchEntity>
@@ -132,6 +170,8 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       handlerTimeout,
       ...(agent ? { telegram: { agent } } : {})
     });
+    this.shotService = new ShotService(this.logger, () => this.ensureShotClient());
+    this.crawler = new KeywordCrawlerService(this.logger, (key: string) => this.config.get(key));
   }
 
   async onModuleInit() {
@@ -161,7 +201,9 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
 
     try {
       await this.bot.telegram.setMyCommands([
-        { command: 'start', description: 'نمایش منوی اصلی' }
+        { command: 'start', description: 'نمایش منوی اصلی' },
+        { command: 'trend', description: 'نمایش ترند کانال ها' },
+        { command: 'candidates', description: 'بررسی کاندیداهای دعوت' }
       ]);
       this.logger.log('Bot commands updated');
     } catch (err) {
@@ -179,11 +221,29 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       });
     });
 
+    this.importRunner = new ImportRunner(this.importQueue, this.importRoot, {
+      process: item => this.processImportItem(item),
+      fileLink: async id => String(await this.bot.telegram.getFileLink(id)),
+      convert: async (source, destination) => {
+        const data = await this.convertLegacyExcelToXlsx(await readFile(source), 'input.xls');
+        await writeFile(destination + '.part', data, {mode: 0o600});
+        await rename(destination + '.part', destination);
+      },
+      message: (chat, text) => this.bot.telegram.sendMessage(chat, text),
+      document: (chat, filename) => this.bot.telegram.sendDocument(chat, {source: filename}),
+      log: text => this.logger.log(text)
+    }, 4);
+    this.importRunner.start();
     this.ensureBotLaunchLoop();
   }
 
   async onModuleDestroy() {
     this.botShutdownRequested = true;
+    this.importRunner?.stop();
+    await this.shotService?.close().catch(() => undefined);
+    await this.crawler?.close().catch(() => undefined);
+    await this.shotClient?.disconnect().catch(() => undefined);
+    await this.importClient?.disconnect().catch(() => undefined);
     try {
       this.bot.stop('shutdown');
       this.logger.log('Bot stopped');
@@ -211,6 +271,12 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       );
     });
 
+    this.bot.command('imports', async ctx => {
+      const rows = this.importQueue.db.prepare('SELECT id,state,total,completed FROM jobs WHERE chat=? ORDER BY created DESC LIMIT 10').all(ctx.chat.id);
+      return ctx.reply(rows.length ? rows.map((row: any) => `شناسه: ${row.id}\nوضعیت: ${row.state} — ${row.completed}/${row.total}`).join('\n\n') : 'صفی برای این گفتگو ثبت نشده است.');
+    });
+    this.bot.command('trend', async ctx => this.handleTrendCommand(ctx as any));
+    this.bot.command('candidates', async ctx => this.handleCandidatesCommand(ctx as any));
     this.bot.on('text', async (ctx) => {
       const text = ((ctx.message as any)?.text || '').trim();
       if (!text || text.startsWith('/')) return;
@@ -230,6 +296,37 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         return ctx.reply('لطفاً فایل اکسل را بفرست؛ هر ردیف باید یک کلمه داشته باشد.', this.mainMenuKeyboard);
       }
 
+      if (text === this.menuCrawlKeyword) {
+        this.pendingInputMode.set(chatId, 'crawl');
+        this.linkImportTextBuffers.delete(chatId);
+        return ctx.reply(
+          'یک کلیدواژه بفرست تا جست وجوی سراسری را اجرا کنم و لایه به لایه کانال ها و گروه ها را دنبال کنم. نتیجه با لینک پیام ها برمی گردد.',
+          this.mainMenuKeyboard
+        );
+      }
+
+      if (text === this.menuCrawlFile) {
+        this.pendingInputMode.set(chatId, 'crawlfile');
+        return ctx.reply(
+          'فایل اکسل کلیدواژه ها را بفرست. ستون «کلیدواژه» خوانده می شود و برای هر کلیدواژه کرال لایه ای اجرا می شود؛ خروجی یک فایل اکسل دسته بندی شده است.',
+          this.mainMenuKeyboard
+        );
+      }
+
+      if (text === this.menuTrend) {
+        this.pendingInputMode.delete(chatId);
+        return this.handleTrendCommand(ctx as any);
+      }
+
+      if (text === this.menuMessageShot) {
+        this.pendingInputMode.set(chatId, 'shot');
+        this.linkImportTextBuffers.delete(chatId);
+        return ctx.reply(
+          'لینک یک پیام تلگرام را بفرست تا تصویر کامل آن را برگردانم. برای چند پیام، فایل اکسل با ستون لینک‌ها بفرست.',
+          this.mainMenuKeyboard
+        );
+      }
+
       if (text === this.menuImportLinks) {
         this.pendingInputMode.set(chatId, 'links');
         this.linkImportTextBuffers.set(chatId, []);
@@ -246,6 +343,12 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       if (mode === 'links') {
         return this.handleLinkImportText(ctx as any, text);
       }
+      if (mode === 'shot') {
+        return this.handleShotText(ctx as any, text);
+      }
+      if (mode === 'crawl') {
+        return this.handleKeywordCrawl(ctx as any, text);
+      }
       if (mode === 'keyword') {
         this.pendingInputMode.delete(chatId);
       } else {
@@ -260,14 +363,21 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
 
     this.bot.on('document', async (ctx) => {
       const chatId = ctx.chat?.id as number | undefined;
+      if (chatId && this.pendingInputMode.get(chatId) === 'crawlfile') {
+        return this.handleCrawlKeywordFile(ctx as any);
+      }
       if (chatId && this.pendingInputMode.get(chatId) === 'links') {
         return this.handleLinkImportFile(ctx as any);
+      }
+      if (chatId && this.pendingInputMode.get(chatId) === 'shot') {
+        return this.handleShotFile(ctx as any);
       }
       return this.handleKeywordFile(ctx as any);
     });
 
     this.bot.on('callback_query', async (ctx) => {
       const data = (ctx.callbackQuery as any).data as string;
+      if (data?.startsWith('cand:')) return this.handleCandidateCallback(ctx as any);
       if (!data?.startsWith('pg:')) return ctx.answerCbQuery();
       await ctx.answerCbQuery();
       const [, searchId, source, pageStr] = data.split(':');
@@ -699,10 +809,6 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     return [title, ...links.map((link) => 'ـ ' + link)].join('\n');
   }
 
-  private formatPlainLinks(links: string[]): string {
-    return links.join('\n');
-  }
-
   private formatGroupedMessages(title: string, groups: GroupedChannelLinks[]): string {
     if (!groups.length) return '';
     const body = groups
@@ -712,6 +818,46 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       ].join('\n'))
       .join('\n\n');
     return title + '\n' + body;
+  }
+
+  private isPromoInviteLink(link: string): boolean {
+    const raw = String(link || '').trim();
+    if (!raw) return false;
+    if (this.parseBotLink(raw)) return true;
+    const normalized = this.normalizeTelegramLink(raw);
+    if (!/^https:\/\/t\.me\//i.test(normalized)) return false;
+    if (this.parseMessageLink(normalized)) return false;
+    return /[?&](?:start|startgroup|startapp)=/i.test(normalized);
+  }
+
+  private sanitizeGroupInviteLink(link: string): string {
+    const raw = String(link || '').trim();
+    if (!raw || this.isPromoInviteLink(raw)) return '';
+    return raw;
+  }
+
+  private prepareMessageGroups(groups: SearchMessageGroup[]): SearchMessageGroup[] {
+    const prepared: SearchMessageGroup[] = [];
+    for (const group of groups || []) {
+      const messageLinks: string[] = [];
+      const seen = new Set<string>();
+      for (const rawLink of group.messageLinks || []) {
+        const raw = String(rawLink || '').trim();
+        const parsed = this.parseMessageLink(raw);
+        if (!parsed) continue;
+        if (seen.has(parsed.link)) continue;
+        seen.add(parsed.link);
+        messageLinks.push(raw);
+      }
+      if (!messageLinks.length) continue;
+      prepared.push({
+        uid: group.uid,
+        title: group.title,
+        inviteLink: this.sanitizeGroupInviteLink(group.inviteLink),
+        messageLinks
+      });
+    }
+    return prepared;
   }
 
   private formatSearchMessageGroups(title: string, groups: SearchMessageGroup[]): string {
@@ -980,8 +1126,11 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     keyword: string;
     maxIterations: number;
     crawlRuntimeMs?: number;
+    durable?: boolean;
+    quick?: boolean;
   }): Promise<CrawlRunResult> {
     const { chatId, userId, keyword, maxIterations } = params;
+    const durable = params.durable === true;
     const dbOpTimeoutMs = Math.max(10000, Number(this.config.get<number>('dbOpTimeoutMs') || 120000));
     const configuredCrawlRuntimeMs = Math.max(
       60000,
@@ -1005,7 +1154,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
           searchDbId,
           maxIterations,
           searchRef,
-          { abortSignal: crawlAbortController.signal }
+          { abortSignal: crawlAbortController.signal, quick: params.quick === true }
         ),
         crawlTimeoutMs,
         'crawlKeywordIterative',
@@ -1019,7 +1168,12 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
           });
         }
       );
-      const resultLinks = crawl.clientLinks.length ? crawl.clientLinks : crawl.links;
+      const resolvedCatalogCrawl = crawl.resolutionStatus === 'resolved' || Boolean(crawl.resolvedWork);
+      const resultLinks = crawl.clientLinks.length
+        ? crawl.clientLinks
+        : resolvedCatalogCrawl
+          ? []
+          : crawl.links;
       const displayLinks = this.filterClientMessageLinks(resultLinks);
       this.setInMemoryLinks(searchRef, resultLinks);
       this.logger.log('Crawl job completed', {
@@ -1030,7 +1184,10 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         chatsProcessed: crawl.chatsProcessed,
         messagesStored: crawl.messagesStored,
         linksFound: resultLinks.length,
-        displayLinks: displayLinks.length
+        displayLinks: displayLinks.length,
+        incrementalCacheUsed: crawl.incrementalCacheUsed === true,
+        cachedMatches: crawl.cachedMatches ?? 0,
+        refreshedMatches: crawl.refreshedMatches ?? 0
       });
 
       try {
@@ -1071,6 +1228,8 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         displayLinks
       };
     } catch (err) {
+      // A queued import retries incomplete work; normal interactive requests may show partial findings.
+      if (durable) throw err;
       const message = err instanceof Error ? err.message : String(err);
       this.logger.error('Keyword crawl failed', message);
       try {
@@ -1188,14 +1347,34 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       searchRef = run.searchRef;
       await this.bot.telegram.sendMessage(
         chatId,
-        `نتیجه آماده شد ✅\nعبارت: «${keyword}»\nکانال‌های بررسی‌شده: ${run.crawl.chatsProcessed}\nپیام‌های مرتبط: ${run.crawl.messagesStored}\nلینک‌های قابل نمایش: ${run.displayLinks.length}`,
+        formatCrawlResultSummary({
+          keyword,
+          chatsProcessed: run.crawl.chatsProcessed,
+          messagesStored: run.crawl.messagesStored,
+          displayLinksCount: run.displayLinks.length,
+          resolution: run.crawl,
+          incrementalCacheUsed: run.crawl.incrementalCacheUsed,
+          cachedMatches: run.crawl.cachedMatches,
+          refreshedMatches: run.crawl.refreshedMatches
+        }),
         this.mainMenuKeyboard
       );
+
+      if (run.crawl.resolutionStatus === 'ambiguous') {
+        await this.bot.telegram.sendMessage(
+          chatId,
+          formatAmbiguousOptions(run.crawl.ambiguousOptions),
+          this.mainMenuKeyboard
+        );
+        return;
+      }
 
       if (!run.resultLinks.length) {
         await this.bot.telegram.sendMessage(
           chatId,
-          'متأسفانه برای این عبارت لینک تلگرامی قابل نمایش پیدا نشد.',
+          run.crawl.resolvedWork
+            ? formatNoVerifiedMatchesMessage(run.crawl)
+            : 'متأسفانه برای این عبارت لینک تلگرامی قابل نمایش پیدا نشد.',
           this.mainMenuKeyboard
         );
         return;
@@ -1215,8 +1394,74 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async findLatestCachedSearch(keyword: string): Promise<SearchEntity | null> {
+  private async resolveCatalogResolutionStatus(
+    keyword?: string | null,
+    searchId?: string | null
+  ): Promise<'resolved' | 'ambiguous' | 'unresolved'> {
+    if (!keyword) return 'unresolved';
+    const service = this.searchService as any;
+    const keys = [searchId ? String(searchId) : ''].filter(Boolean);
+    for (const key of keys) {
+      try {
+        const plan = service?.searchPlans?.get?.(key);
+        if (plan?.resolvedWork || plan?.status === 'resolved') return 'resolved';
+        if (plan?.status === 'ambiguous') return 'ambiguous';
+      } catch {
+        // ignore optional runtime plan lookup failures
+      }
+    }
+    if (typeof service?.resolveCatalogPlanForKeyword === 'function') {
+      try {
+        const plan = await service.resolveCatalogPlanForKeyword(keyword);
+        if (plan?.resolvedWork || plan?.status === 'resolved') return 'resolved';
+        if (plan?.status === 'ambiguous') return 'ambiguous';
+        return 'unresolved';
+      } catch {
+        // fall through to optional resolved keyword helper
+      }
+    }
+    if (typeof service?.isResolvedCatalogKeyword === 'function') {
+      try {
+        return (await service.isResolvedCatalogKeyword(keyword)) ? 'resolved' : 'unresolved';
+      } catch {
+        return 'unresolved';
+      }
+    }
+    return 'unresolved';
+  }
+
+  private async isResolvedCatalogTitle(keyword?: string | null, searchId?: string | null): Promise<boolean> {
+    return (await this.resolveCatalogResolutionStatus(keyword, searchId)) === 'resolved';
+  }
+
+  private async getVerifiedCachedGroupLinks(search: SearchEntity): Promise<string[]> {
+    const numericId = this.toNumericSearchId(String(search.id));
+    if (numericId === null || typeof this.searchService?.getMessageGroupsBySearchId !== 'function') return [];
     try {
+      const groups = await this.searchService.getMessageGroupsBySearchId(numericId, search.keyword);
+      const prepared = this.prepareMessageGroups(groups || []);
+      const links = new Set<string>();
+      for (const group of prepared) {
+        for (const link of group.messageLinks || []) {
+          const trimmed = String(link || '').trim();
+          if (trimmed) links.add(trimmed);
+        }
+      }
+      return Array.from(links);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.warn('Cached verified group lookup failed', { searchId: search.id, error: message });
+      return [];
+    }
+  }
+
+  private async findLatestCachedSearch(
+    keyword: string,
+    catalogStatus?: 'resolved' | 'ambiguous' | 'unresolved'
+  ): Promise<SearchEntity | null> {
+    try {
+      const status = catalogStatus ?? await this.resolveCatalogResolutionStatus(keyword);
+      if (status !== 'unresolved') return null;
       const cacheTtlMs = Number(this.config.get<number>('searchCacheTtlMs') ?? 7 * 24 * 60 * 60 * 1000);
       if (cacheTtlMs <= 0) return null;
       const cacheCutoff = new Date(Date.now() - cacheTtlMs);
@@ -1261,7 +1506,14 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     return null;
   }
 
-  private async getCachedSearchLinks(search: SearchEntity): Promise<string[]> {
+  private async getCachedSearchLinks(
+    search: SearchEntity,
+    catalogStatus?: 'resolved' | 'ambiguous' | 'unresolved'
+  ): Promise<string[]> {
+    const status = catalogStatus ?? await this.resolveCatalogResolutionStatus(search.keyword, String(search.id));
+    if (status !== 'unresolved') {
+      return status === 'resolved' ? this.getVerifiedCachedGroupLinks(search) : [];
+    }
     const dbLinks = this.parseJsonStringArray(search.results_links);
     if (dbLinks.length) return dbLinks;
 
@@ -1285,6 +1537,78 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private getChannelPool(): any {
+    return (this.searchService as any)?.channelPoolService || null;
+  }
+
+  private async handleTrendCommand(ctx: any): Promise<void> {
+    const text = String((ctx?.message as any)?.text || '').trim();
+    const mode: 'animation' | 'general' = /(?:^|\s)(?:animation|anime|انیمیشن|انیمه)(?:\s|$)/i.test(text)
+      ? 'animation'
+      : 'general';
+    try {
+      const snapshot = this.trendingService && typeof this.trendingService.getFreshSnapshot === 'function'
+        ? await this.trendingService.getFreshSnapshot({ mode, maxAgeMs: 3 * 60 * 60 * 1000, budgetMs: 75000 })
+        : null;
+      await ctx.reply(formatTrendingReply(snapshot?.rows || []), this.mainMenuKeyboard);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.warn('Trend command failed', { error: message });
+      await ctx.reply('ساخت ترند کانال ها در حال حاضر ممکن نشد. لطفا کمی بعد دوباره امتحان کن.', this.mainMenuKeyboard);
+    }
+  }
+
+  private candidateSource(row: any): string {
+    return String(row?.source_link || row?.source_chat || row?.username || row?.peer_id || '').trim();
+  }
+
+  private async handleCandidatesCommand(ctx: any): Promise<void> {
+    const ownerId = resolveOwnerTelegramId(process.env);
+    if (!isOwnerPrivateCommandContext(ctx, ownerId)) {
+      return ctx.reply('دسترسی مجاز نیست.');
+    }
+    const pool = this.getChannelPool();
+    if (!pool || typeof pool.listPendingCandidates !== 'function') {
+      return ctx.reply('خواندن کاندیداها در حال حاضر ممکن نشد.');
+    }
+    const rows = await pool.listPendingCandidates(10);
+    if (!Array.isArray(rows) || !rows.length) {
+      return ctx.reply('کاندیدایی در انتظار تایید نیست.');
+    }
+    const lines: string[] = ['کاندیداهای در انتظار تایید:'];
+    const keyboard: any[] = [];
+    for (const row of rows) {
+      const title = String(row.title || row.username || row.peer_id || 'بدون عنوان').trim();
+      const source = this.candidateSource(row) || '-';
+      lines.push(
+        `شناسه ${row.id}: ${title}`,
+        `  منبع: ${source}`,
+        `  لینک دعوت: ${row.invite_link || '-'}`
+      );
+      keyboard.push([
+        Markup.button.callback('تایید', `cand:approve:${row.id}`),
+        Markup.button.callback('رد', `cand:reject:${row.id}`)
+      ]);
+    }
+    return ctx.reply(lines.join('\n'), Markup.inlineKeyboard(keyboard));
+  }
+
+  private async handleCandidateCallback(ctx: any): Promise<void> {
+    const ownerId = resolveOwnerTelegramId(process.env);
+    if (!isOwnerPrivateCallbackContext(ctx, ownerId)) {
+      return ctx.answerCbQuery('دسترسی مجاز نیست.');
+    }
+    const data = String(ctx?.callbackQuery?.data || '');
+    const match = data.match(/^cand:(approve|reject):(\d+)$/);
+    if (!match) return ctx.answerCbQuery();
+    const status: 'approved' | 'rejected' = match[1] === 'approve' ? 'approved' : 'rejected';
+    const pool = this.getChannelPool();
+    const updated = pool && typeof pool.updateCandidateStatus === 'function'
+      ? await pool.updateCandidateStatus(match[2], status)
+      : false;
+    return ctx.answerCbQuery(updated ? 'وضعیت کاندیدا ثبت شد.' : 'کاندیدا پیدا نشد.');
+  }
+
   private async handleKeywordSearch(ctx: any, rawInput: string, fromCommand: boolean) {
     const chatId = ctx.chat?.id as number | undefined;
     if (!chatId) return;
@@ -1302,9 +1626,10 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     const user = await this.userRepo.findOne({ where: { telegram_id: tgId } });
     if (!user) return ctx.reply('لطفاً اول دستور start را بزن تا منوی اصلی فعال شود.', this.mainMenuKeyboard);
 
-    const cachedSearch = await this.findLatestCachedSearch(keyword);
+    const catalogStatus = await this.resolveCatalogResolutionStatus(keyword);
+    const cachedSearch = await this.findLatestCachedSearch(keyword, catalogStatus);
     if (cachedSearch) {
-      const cachedLinks = await this.getCachedSearchLinks(cachedSearch);
+      const cachedLinks = await this.getCachedSearchLinks(cachedSearch, catalogStatus);
       this.logger.log('Serving keyword from cached search results', {
         chatId,
         keyword,
@@ -1338,268 +1663,53 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async handleKeywordFile(ctx: any) {
-    const chatId = ctx.chat?.id as number | undefined;
-    if (!chatId) return;
+    return this.enqueueImportDocument(ctx, 'keywords');
+  }
 
-    if (this.runningChats.has(chatId)) {
-      return ctx.reply('یک جستجو هنوز در حال اجراست؛ لطفاً چند لحظه صبر کن.', this.mainMenuKeyboard);
+  private async enqueueImportDocument(ctx: any, kind: 'keywords' | 'links') {
+    const chatId = ctx.chat?.id;
+    const doc = ctx.message?.document;
+    if (!chatId || !doc?.file_id) return;
+    const name = String(doc.file_name || '').toLowerCase();
+    if (!/\.xlsx?$/.test(name)) return ctx.reply('فقط فایل xlsx یا xls قابل قبول است.');
+    if (Number(doc.file_size || 0) > 20 * 1024 * 1024) return ctx.reply('محدودیت دانلود تلگرام ۲۰ مگابایت است؛ فایل را به چند فایل کوچک‌تر تقسیم کنید.');
+    const user = await this.userRepo.findOne({where: {telegram_id: String(ctx.from?.id || '')}});
+    if (!user) return ctx.reply('لطفاً اول دستور /start را بزنید.');
+    const caption = String(ctx.message?.caption || '');
+    const iterations = Number(caption.match(/--?(?:iter|iterations?)(?:=|\s+)(\d+)/i)?.[1] || this.config.get<number>('excelCrawlIterations') || 1);
+    const id = this.importQueue.createJob(kind, chatId, {
+      fileId: doc.file_id, legacy: name.endsWith('.xls'), userId: user.id,
+      maxIterations: Math.max(1, Math.min(50, iterations)),
+      joinInvites: true, joinPublic: true, startBots: true
+    });
+    this.pendingInputMode.delete(chatId);
+    await ctx.reply(`فایل در صف پایدار ثبت شد. پردازش پس از راه‌اندازی مجدد هم ادامه دارد.\nشناسه: ${id}\nوضعیت: /imports`, this.mainMenuKeyboard);
+  }
+
+  private async processImportItem(item: QueueItem): Promise<any> {
+    if (item.kind === 'links') {
+      if (!this.importClient) this.importClient = await createImportClient();
+      return processQueuedLink(this.importClient, item, payload => this.importQueue.checkpointPayload(item.id, payload));
     }
-
-    const doc = (ctx.message as any)?.document;
-    if (!doc?.file_id) {
-      return ctx.reply('لطفاً یک فایل اکسل معتبر با پسوند xlsx یا xls بفرست.', this.mainMenuKeyboard);
+    if (item.kind !== 'keywords') throw new Error('Unsupported import kind');
+    // Keyword-to-link cache: each keyword searched once, all future jobs reuse the results.
+    const cached = this.importQueue.lookupCache(item.payload.keyword);
+    if (cached) {
+      return {status: 'complete', rows: this.buildExportRows(cached.links, item.payload.keyword), cached: true};
     }
-    const fileName = String(doc.file_name || '').trim().toLowerCase();
-    if (!fileName.endsWith('.xlsx') && !fileName.endsWith('.xls')) {
-      return ctx.reply('فرمت فایل پشتیبانی نمی‌شود؛ فقط فایل xlsx یا xls قابل قبول است.', this.mainMenuKeyboard);
-    }
-
-    const tgId = String(ctx.from?.id || '');
-    const user = await this.userRepo.findOne({ where: { telegram_id: tgId } });
-    if (!user) return ctx.reply('لطفاً اول دستور start را بزن تا منوی اصلی فعال شود.', this.mainMenuKeyboard);
-
-    const caption = String((ctx.message as any)?.caption || '');
-    const iterMatch = caption.match(/--?(?:iter|iterations?)(?:=|\s+)(\d+)/i);
-    const defaultIterations = Math.max(1, Number(this.config.get<number>('crawlIterations') || 5));
-    const maxIterations = Math.max(
-      1,
-      Math.min(50, iterMatch ? Number.parseInt(iterMatch[1], 10) || defaultIterations : defaultIterations)
-    );
-
-    this.runningChats.add(chatId);
     try {
-      const fileLink = await this.bot.telegram.getFileLink(doc.file_id);
-      const response = await fetch(fileLink.toString());
-      if (!response.ok) {
-        throw new Error(`failed to download file (${response.status})`);
-      }
-      const content = Buffer.from(await response.arrayBuffer());
-      const workbook = await this.loadExcelWorkbook(content, fileName);
-      const batches = this.extractKeywordBatchesFromWorkbook(workbook);
-      if (!batches.length) {
-        await ctx.reply('داخل فایل اکسل هیچ کلمه‌ای پیدا نکردم.', this.mainMenuKeyboard);
-        return;
-      }
-
-      const maxKeywordsPerFile = 200;
-      let remaining = maxKeywordsPerFile;
-      const limitedBatches: KeywordSheetBatch[] = [];
-      for (const batch of batches) {
-        if (remaining <= 0) break;
-        const keywords = batch.keywords.slice(0, remaining);
-        if (!keywords.length) continue;
-        limitedBatches.push({
-          inputSheetName: batch.inputSheetName,
-          keywords
-        });
-        remaining -= keywords.length;
-      }
-
-      const originalKeywordsCount = batches.reduce((sum, b) => sum + b.keywords.length, 0);
-      const limitedKeywordsCount = limitedBatches.reduce((sum, b) => sum + b.keywords.length, 0);
-      const excelConcurrency = Math.max(
-        1,
-        Number(this.config.get<number>('excelCrawlConcurrency') || 2)
-      );
-      const excelCrawlRuntimeMs = Math.max(
-        60000,
-        Number(this.config.get<number>('excelCrawlMaxRuntimeMs') || 180000)
-      );
-      const excelIterations = Math.max(
-        1,
-        Math.min(maxIterations, Number(this.config.get<number>('excelCrawlIterations') || 1))
-      );
-      await ctx.reply(
-        `فایل اکسل دریافت شد 📄\nتعداد شیت‌ها: ${batches.length}\nتعداد کلمه‌ها: ${originalKeywordsCount}\nجستجو برای ${limitedKeywordsCount} کلمه شروع شد.`,
-        this.mainMenuKeyboard
-      );
-
-      const sheetResults: Array<{
-        inputSheetName: string;
-        rows: Map<string, ExportLinkRow>;
-        errors: string[];
-      }> = limitedBatches.map((batch) => ({
-        inputSheetName: batch.inputSheetName,
-        rows: new Map<string, ExportLinkRow>(),
-        errors: []
-      }));
-
-      const tasks: Array<{ sheetIndex: number; sheetName: string; keyword: string }> = [];
-      for (let sheetIndex = 0; sheetIndex < limitedBatches.length; sheetIndex += 1) {
-        const batch = limitedBatches[sheetIndex];
-        for (const keyword of batch.keywords) {
-          tasks.push({
-            sheetIndex,
-            sheetName: batch.inputSheetName,
-            keyword
-          });
-        }
-      }
-
-      const keywordPromiseCache = new Map<string, Promise<{ rows: ExportLinkRow[]; error?: string }>>();
-      const executeKeyword = (keyword: string): Promise<{ rows: ExportLinkRow[]; error?: string }> => {
-        const cacheKey = keyword.trim();
-        const existing = keywordPromiseCache.get(cacheKey);
-        if (existing) return existing;
-
-        const promise = (async () => {
-          try {
-            const run = await this.runCrawlAndPersist({
-              chatId,
-              userId: user.id,
-              keyword,
-              maxIterations: excelIterations,
-              crawlRuntimeMs: excelCrawlRuntimeMs
-            });
-            return { rows: this.buildExportRows(run.resultLinks, keyword) };
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            return { rows: [], error: message };
-          }
-        })();
-        keywordPromiseCache.set(cacheKey, promise);
-        return promise;
-      };
-
-      let cursor = 0;
-      let completed = 0;
-      const totalTasks = tasks.length;
-      const workerCount = Math.min(totalTasks, excelConcurrency);
-      const shouldReportProgress = (done: number, total: number): boolean =>
-        done >= 1 || done === total;
-
-      const workers: Array<Promise<void>> = [];
-      for (let w = 0; w < workerCount; w += 1) {
-        workers.push((async () => {
-          while (true) {
-            const idx = cursor;
-            cursor += 1;
-            if (idx >= totalTasks) break;
-
-            const task = tasks[idx];
-            const result = await executeKeyword(task.keyword);
-            if (result.error) {
-              sheetResults[task.sheetIndex].errors.push(`${task.keyword}: ${result.error}`);
-              this.logger.warn('Batch keyword crawl failed', {
-                chatId,
-                sheet: task.sheetName,
-                keyword: task.keyword,
-                error: result.error
-              });
-            } else {
-              for (const row of result.rows) {
-                const key = `${row.type}|||${row.channel}|||${row.uid}|||${row.link}`;
-                if (!sheetResults[task.sheetIndex].rows.has(key)) {
-                  sheetResults[task.sheetIndex].rows.set(key, row);
-                }
-              }
-            }
-
-            completed += 1;
-            if (shouldReportProgress(completed, totalTasks)) {
-              await this.bot.telegram.sendMessage(
-                chatId,
-                `پیشرفت جستجو: ${completed} از ${totalTasks} کلمه پردازش شد.`
-              );
-            }
-          }
-        })());
-      }
-
-      await Promise.all(workers);
-
-      const outputWorkbook = new ExcelJS.Workbook();
-      outputWorkbook.creator = 'telegram-keyword-bot';
-      outputWorkbook.created = new Date();
-      const usedSheetNames = new Set<string>();
-      let exportedRowsCount = 0;
-      const hyperlinkRowLimit = Math.max(
-        0,
-        Number(this.config.get<number>('excelHyperlinkRowLimit') || 5000)
-      );
-      for (let i = 0; i < sheetResults.length; i += 1) {
-        const result = sheetResults[i];
-        const rawName = this.sanitizeSheetName(result.inputSheetName, i);
-        let sheetName = rawName;
-        let suffix = 2;
-        while (usedSheetNames.has(sheetName.toLowerCase())) {
-          const maxBaseLen = Math.max(1, 31 - String(suffix).length - 1);
-          sheetName = `${rawName.slice(0, maxBaseLen)}_${suffix}`;
-          suffix += 1;
-        }
-        usedSheetNames.add(sheetName.toLowerCase());
-
-        const mergedRows = Array.from(result.rows.values());
-        const groupedRows = this.buildGroupedExportRows(mergedRows);
-        exportedRowsCount += mergedRows.length;
-        const worksheet = outputWorkbook.addWorksheet(sheetName);
-        worksheet.columns = [
-          { key: 'keyword', width: 28 },
-          { key: 'type', width: 18 },
-          { key: 'uid', width: 18 },
-          { key: 'title', width: 32 },
-          { key: 'inviteLink', width: 72 },
-          { key: 'messageCount', width: 14 },
-          { key: 'messageLinks', width: 90 }
-        ];
-        const headerRow = worksheet.addRow([
-          'کلمه',
-          'نوع',
-          'Telegram UID / Channel',
-          'Title',
-          'Invite / Root / Bot Link',
-          'تعداد پیام',
-          'Message Links'
-        ]);
-        headerRow.font = { bold: true };
-        const useHyperlinks = hyperlinkRowLimit > 0 && groupedRows.length <= hyperlinkRowLimit;
-        if (!mergedRows.length && !result.errors.length) {
-          worksheet.addRow(['', 'اطلاعات', '', '', 'لینکی پیدا نشد', 0, '']);
-        } else {
-          for (const row of groupedRows) {
-            const worksheetRow = worksheet.addRow([
-              row.keyword || '',
-              row.type,
-              row.uid,
-              row.title,
-              row.inviteLink,
-              row.messageLinks.length,
-              row.messageLinks.join('\n')
-            ]);
-            worksheetRow.alignment = { vertical: 'top', wrapText: true };
-            if (useHyperlinks && /^https?:\/\//i.test(row.inviteLink)) {
-              worksheetRow.getCell(5).value = { text: row.inviteLink, hyperlink: row.inviteLink };
-            }
-          }
-          for (const err of result.errors) {
-            worksheet.addRow(['', 'خطا', '', '', err, 0, '']);
-          }
-        }
-      }
-
-      const outputData = await outputWorkbook.xlsx.writeBuffer();
-      const outputBuffer = Buffer.from(outputData);
-      const failedCount = sheetResults.reduce((sum, s) => sum + s.errors.length, 0);
-      await this.bot.telegram.sendDocument(chatId, {
-        source: outputBuffer,
-        filename: `keyword-results-${Date.now()}.xlsx`
-      } as any);
-      await this.bot.telegram.sendMessage(
-        chatId,
-        `پردازش فایل اکسل تمام شد ✅\nتعداد شیت‌ها: ${sheetResults.length}\nتعداد کلمه‌ها: ${limitedKeywordsCount}\nکلمه‌های ناموفق: ${failedCount}\nلینک‌های خروجی: ${exportedRowsCount}`,
-        this.mainMenuKeyboard
-      );
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      await this.bot.telegram.sendMessage(
-        chatId,
-        `پردازش فایل اکسل ناموفق بود. لطفاً فایل را بررسی کن و دوباره بفرست.\nجزئیات فنی: ${message.length > 250 ? `${message.slice(0, 250)}...` : message}`,
-        this.mainMenuKeyboard
-      );
+      const run = await this.searchService.withDurableRetry(() => this.runCrawlAndPersist({
+        chatId: item.chat, userId: item.options.userId, keyword: item.payload.keyword,
+        maxIterations: 1,
+        crawlRuntimeMs: 30000,
+        durable: true,
+        quick: true
+      }), item.job + ':' + item.key);
+      this.importQueue.setCache(item.payload.keyword, run.resultLinks, item.job);
+      return {status: 'complete', rows: this.buildExportRows(run.resultLinks, item.payload.keyword)};
     } finally {
-      this.pendingInputMode.delete(chatId);
-      this.runningChats.delete(chatId);
       this.searchService.clearRuntimeCaches();
+      this.inMemoryResults.clear();
     }
   }
 
@@ -1611,6 +1721,269 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       return JSON.parse(stdout.slice(start, end + 1));
     } catch {
       return {};
+    }
+  }
+
+
+  private async ensureShotClient(): Promise<TelegramClient> {
+    if (this.shotClient) return this.shotClient;
+    const client = new TelegramClient(
+      new StringSession(process.env.SESSION_STRING || ''),
+      Number(process.env.API_ID || 0),
+      process.env.API_HASH || '',
+      {connectionRetries: 3, requestRetries: 3, floodSleepThreshold: 60}
+    );
+    await client.connect();
+    this.shotClient = client;
+    return client;
+  }
+
+
+
+  private async handleCrawlKeywordFile(ctx: any) {
+    const chatId = ctx.chat?.id as number | undefined;
+    const doc = ctx.message?.document;
+    if (!doc) {
+      return ctx.reply('فایل اکسل را به صورت سند بفرست.', this.mainMenuKeyboard);
+    }
+    const fileName = String(doc.file_name || '');
+    if (!/\.xlsx$/i.test(fileName)) {
+      return ctx.reply('فقط فایل با پسوند xlsx پشتیبانی می شود.', this.mainMenuKeyboard);
+    }
+
+    let keywords: string[] = [];
+    try {
+      const fileLink = await this.bot.telegram.getFileLink(doc.file_id);
+      const res = await fetch(String((fileLink as any).href || fileLink));
+      const buffer = Buffer.from(await res.arrayBuffer());
+      const wb = new ExcelJS.Workbook();
+      await wb.xlsx.load(buffer as any);
+      const ws = wb.worksheets[0];
+      let col = 1;
+      ws.getRow(1).eachCell((cell, c) => {
+        if (String(cell.text || '').trim() === 'کلیدواژه') col = c;
+      });
+      const seen = new Set<string>();
+      ws.eachRow((row, idx) => {
+        if (idx === 1) return;
+        const value = String(row.getCell(col).text || '').trim();
+        if (value && !seen.has(value)) {
+          seen.add(value);
+          keywords.push(value);
+        }
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.warn('Crawl keyword file read failed', {error: message});
+      return ctx.reply('خواندن فایل اکسل ناموفق بود؛ فایل را دوباره بفرست.', this.mainMenuKeyboard);
+    }
+
+    if (!keywords.length) {
+      return ctx.reply('در ستون «کلیدواژه» چیزی پیدا نشد.', this.mainMenuKeyboard);
+    }
+
+    const limit = Number(process.env.CRAWL_FILE_MAX_KEYWORDS || 12);
+    const selected = keywords.slice(0, limit);
+    this.pendingInputMode.delete(chatId as number);
+    await ctx.reply(`فایل دریافت شد: ${keywords.length} کلیدواژه. ${selected.length} مورد اول پردازش می شود.`, this.mainMenuKeyboard);
+    return this.runKeywordBatch(ctx, selected);
+  }
+
+  private async runKeywordBatch(ctx: any, keywords: string[]) {
+    const started = Date.now();
+    const results: Array<{keyword: string; messages: number; chats: number}> = [];
+    for (let i = 0; i < keywords.length; i += 1) {
+      const keyword = keywords[i];
+      try {
+        const summary: any = await this.crawler.crawl(keyword, {
+          depth: Number(process.env.CRAWL_BATCH_DEPTH || 2),
+          maxChatsPerLevel: Number(process.env.CRAWL_BATCH_CHATS || 6),
+          maxRuntimeMs: Number(process.env.CRAWL_BATCH_RUNTIME_MS || 90000),
+          maxJoins: Number(process.env.CRAWL_BATCH_JOINS || 0)
+        });
+        results.push({keyword, messages: Number(summary?.messages || 0), chats: Number(summary?.chats || 0)});
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.logger.warn('Batch crawl keyword failed', {keyword, error: message});
+        results.push({keyword, messages: 0, chats: 0});
+      }
+      if ((i + 1) % 3 === 0 && i + 1 < keywords.length) {
+        await ctx.reply(`پیشرفت: ${i + 1} از ${keywords.length} کلیدواژه انجام شد.`, this.mainMenuKeyboard).catch(() => undefined);
+      }
+    }
+
+    const outPath = `/tmp/crawl-links-${Date.now()}.xlsx`;
+    let exported = {rows: 0, file: outPath};
+    try {
+      exported = await exportCrawlExcel(this.crawler.getDbPath(), outPath, keywords);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.warn('Crawl export failed', {error: message});
+      return ctx.reply('کرال انجام شد ولی ساخت فایل اکسل ناموفق بود.', this.mainMenuKeyboard);
+    }
+
+    const seconds = Math.round((Date.now() - started) / 1000);
+    const totalMessages = results.reduce((sum, r) => sum + r.messages, 0);
+    const caption = `خروجی کرال ${keywords.length} کلیدواژه\nردیف های پیام: ${exported.rows} — پیام های جدید: ${totalMessages} — زمان: ${seconds} ثانیه`;
+    return ctx.replyWithDocument({source: exported.file, filename: 'crawl-links.xlsx'}, {caption});
+  }
+
+  private async handleKeywordCrawl(ctx: any, keyword: string): Promise<void> {
+    const term = (keyword || '').trim();
+    if (!term || term.length < 2) {
+      await ctx.reply('کلیدواژه باید حداقل دو حرف باشد.', this.mainMenuKeyboard);
+      return;
+    }
+    await ctx.reply(`کرال لایه‌ای برای «${term}» شروع شد؛ نتیجه را پس از پایان می‌فرستم.`);
+    let summary;
+    try {
+      summary = await this.crawler.crawl(term, {
+        depth: Number(process.env.CRAWL_DEPTH || this.config.get('crawlDepth') || 3),
+        maxChatsPerLevel: Number(process.env.CRAWL_CHATS_PER_LEVEL || this.config.get('crawlChatsPerLevel') || 10),
+        maxRuntimeMs: Number(process.env.CRAWL_BOT_RUNTIME_MS || this.config.get('crawlBotRuntimeMs') || 180000),
+        maxJoins: Number(process.env.CRAWL_BOT_MAX_JOINS || this.config.get('crawlBotMaxJoins') || 5)
+      });
+    } catch (err) {
+      await ctx.reply(`کرال انجام نشد: ${this.shotErrorText(err)}`, this.mainMenuKeyboard);
+      return;
+    }
+    const local = await this.crawler.localSearch(term, 15).catch(() => []);
+    const seen = new Set<string>();
+    const lines: string[] = [];
+    for (const hit of [...summary.hits, ...local]) {
+      if (!hit.url || seen.has(hit.url)) continue;
+      seen.add(hit.url);
+      const title = (hit.title || '').replace(/\s+/g, ' ').slice(0, 40);
+      lines.push(`${title} — ${hit.url}`);
+      if (lines.length >= 25) break;
+    }
+    const header = [
+      `نتیجه کرال «${term}»`,
+      `پیام یافت‌شده: ${summary.messagesFound} — چت بازدیدشده: ${summary.chatsVisited} — عضوگیری خصوصی: ${summary.privateJoined}`,
+      `دعوت دیده‌شده: ${summary.invitesSeen} — زمان: ${Math.round(summary.durationMs / 1000)} ثانیه`,
+      summary.errors.length ? `هشدارها: ${summary.errors.slice(0, 2).join(' | ')}` : ''
+    ].filter(Boolean).join('\n');
+    const body = lines.length ? lines.join('\n') : 'پیامی با این کلیدواژه پیدا نشد.';
+    const full = `${header}\n\n${body}`;
+    for (let i = 0; i < full.length; i += 3500) {
+      await ctx.reply(full.slice(i, i + 3500), i + 3500 >= full.length ? this.mainMenuKeyboard : undefined);
+    }
+  }
+
+  private async handleShotText(ctx: any, text: string) {
+    const links = extractShotLinks(text);
+    if (!links.length) {
+      const single = parseShotLink(text);
+      if (!single) {
+        return ctx.reply(
+          'لینکی که فرستادی شکل پیام تلگرام را ندارد. نمونه درست: https://t.me/channel/123',
+          this.mainMenuKeyboard
+        );
+      }
+      links.push(single);
+    }
+    if (links.length > 1) {
+      await ctx.reply(`در حال ساخت تصویر برای ${links.length} پیام...`);
+    }
+    for (const item of links.slice(0, 40)) {
+      await this.sendShot(ctx, item.link);
+    }
+  }
+
+  private async handleShotFile(ctx: any) {
+    const doc = ctx.message?.document;
+    if (!doc?.file_id) return;
+    const name = String(doc.file_name || '').toLowerCase();
+    if (!/\.xlsx$/.test(name)) {
+      return ctx.reply('برای چند پیام، فایل با پسوند xlsx بفرست که ستون لینک‌ها در آن باشد.', this.mainMenuKeyboard);
+    }
+    if (Number(doc.file_size || 0) > 20 * 1024 * 1024) {
+      return ctx.reply('حجم فایل بیشتر از حد مجاز تلگرام است.', this.mainMenuKeyboard);
+    }
+    let links: string[] = [];
+    try {
+      const fileLink = await this.bot.telegram.getFileLink(doc.file_id);
+      const response = await fetch(String(fileLink));
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const workbook = new ExcelJS.Workbook();
+      await workbook.xlsx.load((await response.arrayBuffer()) as any);
+      const seen = new Set<string>();
+      workbook.eachSheet(sheet => {
+        sheet.eachRow({includeEmpty: false}, row => {
+          row.eachCell({includeEmpty: false}, cell => {
+            const candidates: string[] = [];
+            const text = this.getCellText(cell);
+            if (text) candidates.push(text);
+            const hyperlink = (cell.value as any)?.hyperlink;
+            if (typeof hyperlink === 'string') candidates.push(hyperlink);
+            for (const candidate of candidates) {
+              const parsed = parseShotLink(candidate);
+              if (parsed && !seen.has(parsed.link)) {
+                seen.add(parsed.link);
+                links.push(parsed.link);
+              }
+            }
+          });
+        });
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return ctx.reply(`خواندن فایل ممکن نشد: ${message}`, this.mainMenuKeyboard);
+    }
+
+    if (!links.length) {
+      return ctx.reply('در فایل هیچ لینک معتبر پیامی پیدا نشد.', this.mainMenuKeyboard);
+    }
+    await ctx.reply(`در حال ساخت تصویر برای ${links.length} پیام...`);
+    let ok = 0;
+    const failed: string[] = [];
+    for (const link of links.slice(0, 40)) {
+      const sent = await this.sendShot(ctx, link);
+      if (sent) ok += 1;
+      else failed.push(link);
+    }
+    const suffix = links.length > 40 ? `\\n${links.length - 40} لینک باقی ماند؛ فایل را کوچک‌تر کن.` : '';
+    await ctx.reply(
+      `تمام شد. موفق: ${ok}، ناموفق: ${failed.length}${suffix}`,
+      this.mainMenuKeyboard
+    );
+  }
+
+  private shotErrorText(err: unknown): string {
+    if (!err) return 'خطای نامشخص';
+    if (typeof err === 'string') return err;
+    const anyErr = err as any;
+    const text =
+      anyErr.message ||
+      anyErr.errorMessage ||
+      anyErr.description ||
+      anyErr.error?.message ||
+      (typeof anyErr.toString === 'function' && anyErr.toString() !== '[object Object]'
+        ? anyErr.toString()
+        : '');
+    if (text) return String(text);
+    try {
+      return JSON.stringify(anyErr).slice(0, 300);
+    } catch {
+      return 'خطای نامشخص';
+    }
+  }
+
+  private async sendShot(ctx: any, link: string): Promise<boolean> {
+    const parsed = parseShotLink(link);
+    if (!parsed) return false;
+    try {
+      const png = await this.shotService.render(parsed);
+      await ctx.replyWithPhoto(
+        {source: png, filename: 'message.png'},
+        {caption: parsed.link}
+      );
+      return true;
+    } catch (err) {
+      const message = this.shotErrorText(err);
+      this.logger.warn('Shot render failed', {link: parsed.link, error: message});
+      await ctx.reply(`تصویر ${parsed.link} ساخته نشد: ${message}`).catch(() => undefined);
+      return false;
     }
   }
 
@@ -1835,11 +2208,15 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         .join('\\n');
 
     return [
-      'پردازش لینک‌ها تمام شد ✅',
+      payload.complete === false
+        ? 'پردازش لینک‌ها با خروجی نیمه‌تمام متوقف شد ⚠️'
+        : 'پردازش لینک‌ها تمام شد ✅',
       `لینک‌های ورودی: ${payload.inputLinks ?? results.length}`,
+      `لینک‌های پردازش‌شده: ${payload.processedInputLinks ?? results.length}`,
       `نتیجه‌های ذخیره‌شده: ${results.length}`,
       `لینک‌های استخراج‌شده از بات‌ها: ${nestedLinks}`,
       `خطاها: ${errors}`,
+      payload.complete === false && payload.stopReason ? `وضعیت batch: نیمه‌تمام (${payload.stopReason})` : '',
       '',
       'وضعیت‌ها:',
       compactCounts(statusCounts) || '-',
@@ -1850,51 +2227,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async handleLinkImportFile(ctx: any) {
-    const chatId = ctx.chat?.id as number | undefined;
-    if (!chatId) return;
-
-    if (this.runningChats.has(chatId)) {
-      return ctx.reply('یک پردازش هنوز در حال اجراست؛ لطفاً چند لحظه صبر کن.', this.mainMenuKeyboard);
-    }
-
-    const doc = (ctx.message as any)?.document;
-    if (!doc?.file_id) {
-      return ctx.reply('لطفاً یک فایل اکسل معتبر با پسوند xlsx بفرست.', this.mainMenuKeyboard);
-    }
-    const fileName = String(doc.file_name || '').trim().toLowerCase();
-    if (!fileName.endsWith('.xlsx') && !fileName.endsWith('.xls')) {
-      return ctx.reply('برای اضافه کردن لینک‌ها فقط فایل xlsx یا xls قابل قبول است.', this.mainMenuKeyboard);
-    }
-
-    this.runningChats.add(chatId);
-    const tmpDir = await mkdtemp(join(tmpdir(), 'telegram-link-import-'));
-    const inputPath = join(tmpDir, this.tempExcelFileName(fileName));
-    try {
-      const fileLink = await this.bot.telegram.getFileLink(doc.file_id);
-      const response = await fetch(fileLink.toString());
-      if (!response.ok) {
-        throw new Error(`failed to download file (${response.status})`);
-      }
-      const content = Buffer.from(await response.arrayBuffer());
-      const importContent = fileName.endsWith('.xls')
-        ? await this.convertLegacyExcelToXlsx(content, fileName)
-        : content;
-      await writeFile(inputPath, importContent);
-      await ctx.reply('فایل لینک‌ها دریافت شد. پردازش join/start و ذخیره‌سازی شروع شد.', this.mainMenuKeyboard);
-      await this.runLinkImport(ctx, tmpDir, ['--input', inputPath]);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      await this.bot.telegram.sendMessage(
-        chatId,
-        `پردازش فایل لینک‌ها ناموفق بود.\nجزئیات فنی: ${message.length > 500 ? message.slice(0, 500) + '...' : message}`,
-        this.mainMenuKeyboard
-      );
-    } finally {
-      this.pendingInputMode.delete(chatId);
-      this.linkImportTextBuffers.delete(chatId);
-      this.runningChats.delete(chatId);
-      await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
-    }
+    return this.enqueueImportDocument(ctx, 'links');
   }
 
   private async handleLinkImportText(ctx: any, text: string) {
@@ -1939,26 +2272,23 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
   private async processBufferedLinkImportText(ctx: any, text: string) {
     const chatId = ctx.chat?.id as number | undefined;
     if (!chatId) return;
-
-    this.runningChats.add(chatId);
-    const tmpDir = await mkdtemp(join(tmpdir(), 'telegram-link-import-'));
-    const inputPath = join(tmpDir, 'telegram-link-import-input.txt');
+    const id = this.importQueue.createJob('links', chatId, { text: true, joinInvites: true, joinPublic: true, startBots: true }, 'staging');
+    const directory = join(this.importRoot, id);
     try {
-      await writeFile(inputPath, text, 'utf8');
-      await ctx.reply('همه متن‌های لینک دریافت شد. پردازش join/start و ذخیره‌سازی شروع شد.', this.mainMenuKeyboard);
-      await this.runLinkImport(ctx, tmpDir, ['--input', inputPath]);
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      const input = join(directory, 'input.txt');
+      await writeFile(input + '.part', text, { encoding: 'utf8', mode: 0o600 });
+      await rename(input + '.part', input);
+      this.importQueue.activateIngestion(id);
+      await ctx.reply(`متن لینک‌ها در صف پایدار ثبت شد.\nشناسه: ${id}\nوضعیت: /imports`, this.mainMenuKeyboard);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      await this.bot.telegram.sendMessage(
-        chatId,
-        `پردازش متن لینک‌ها ناموفق بود.\nجزئیات فنی: ${message.length > 500 ? message.slice(0, 500) + '...' : message}`,
-        this.mainMenuKeyboard
-      );
+      this.importQueue.db.prepare("UPDATE jobs SET state='failed',error=? WHERE id=?").run(message.slice(0, 1000), id);
+      await this.bot.telegram.sendMessage(chatId, `ثبت متن لینک‌ها ناموفق بود.\nجزئیات فنی: ${message.slice(0, 500)}`, this.mainMenuKeyboard);
     } finally {
       this.pendingInputMode.delete(chatId);
       this.linkImportTextBuffers.delete(chatId);
       this.runningChats.delete(chatId);
-      await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
@@ -1971,28 +2301,55 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       60000,
       Number(this.config.get<number>('linkImportTimeoutMs') || 600000)
     );
-    const { stdout, stderr } = await execFileAsync(
-      'npm',
-      [
-        'run',
-        'telegram:import-links',
-        '--',
-        ...inputArgs,
-        '--joinInvites',
-        'true',
-        '--joinPublic',
-        'true',
-        '--startBots',
-        'true',
-        '--out',
-        outputPath
-      ],
-      {
+    const childMaxRuntimeMs = Math.max(30000, timeout - 60000);
+    let stdout = '';
+    let stderr = '';
+    try {
+      const result = await execFileAsync(
+        'npm',
+        [
+          'run',
+          'telegram:import-links',
+          '--',
+          ...inputArgs,
+          '--joinInvites',
+          'true',
+          '--joinPublic',
+          'true',
+          '--startBots',
+          'true',
+          '--maxRuntimeMs',
+          String(childMaxRuntimeMs),
+          '--out',
+          outputPath
+        ],
+        {
+          cwd: process.cwd(),
+          timeout,
+          maxBuffer: 20 * 1024 * 1024
+        }
+      );
+      stdout = result.stdout;
+      stderr = result.stderr;
+    } catch (err) {
+      const execError = err as LinkImportExecError;
+      const stdoutText = String(execError.stdout || '').trim();
+      const stderrText = String(execError.stderr || '').trim();
+      const details = [
+        execError.killed ? `timeout after ${timeout}ms` : '',
+        execError.code !== undefined ? `exit code ${execError.code}` : '',
+        execError.signal ? `signal ${execError.signal}` : '',
+        stderrText ? `stderr: ${stderrText.slice(0, 2000)}` : '',
+        stdoutText ? `stdout: ${stdoutText.slice(0, 2000)}` : ''
+      ].filter(Boolean).join('\n');
+      this.logger.error('Telegram link import command failed', execError.stack || execError.message, {
         cwd: process.cwd(),
-        timeout,
-        maxBuffer: 20 * 1024 * 1024
-      }
-    );
+        timeoutMs: timeout,
+        outputPath,
+        details
+      });
+      throw new Error(details ? `${execError.message}\n${details}` : execError.message);
+    }
 
     const resultJson = await readFile(outputPath, 'utf8').catch(() => stdout);
     const summary = this.summarizeImportLinks(resultJson || stdout);
@@ -2112,31 +2469,40 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       : source === 'telegram'
         ? doc?.results_telegram || []
         : bestLinks;
-    const linkItems = source === 'links'
-      ? this.filterClientMessageLinks(items as string[])
-      : [];
-    const botItems = source === 'links'
-      ? this.filterClientBotLinks(items as string[])
-      : [];
-    const groupedLinkItems = source === 'links'
-      ? this.groupClientMessageLinks(linkItems)
-      : [];
     const dbMessageGroups = source === 'links' && numericId !== null
-      ? await this.searchService.getMessageGroupsBySearchId(numericId)
+      ? await this.searchService.getMessageGroupsBySearchId(numericId, doc?.keyword)
       : [];
-    const displayMessageGroups = dbMessageGroups.length ? dbMessageGroups : groupedLinkItems.map((entry) => ({
-      uid: entry.channelId,
-      title: entry.channelId,
-      inviteLink: '',
-      messageLinks: entry.links
-    }));
+    let displayMessageGroups: SearchMessageGroup[] = [];
+    if (source === 'links') {
+      displayMessageGroups = this.prepareMessageGroups(dbMessageGroups);
+      if (!displayMessageGroups.length) {
+        const resolvedCatalog = await this.isResolvedCatalogTitle(doc?.keyword, searchId);
+        if (!resolvedCatalog) {
+          const rawGroups = new Map<string, SearchMessageGroup>();
+          for (const rawLink of items as string[]) {
+            const raw = String(rawLink || '').trim();
+            const parsed = this.parseMessageLink(raw);
+            if (!parsed) continue;
+            const group = rawGroups.get(parsed.channelId) || {
+              uid: parsed.channelId,
+              title: parsed.channelId,
+              inviteLink: '',
+              messageLinks: []
+            };
+            if (!group.messageLinks.includes(raw)) group.messageLinks.push(raw);
+            rawGroups.set(parsed.channelId, group);
+          }
+          displayMessageGroups = this.prepareMessageGroups(Array.from(rawGroups.values()));
+        }
+      }
+    }
     const pageSize = source === 'web'
       ? Number(this.config.get<number>('webPageSize') || 10)
       : source === 'telegram'
         ? Number(this.config.get<number>('tgPageSize') || 5)
         : Number(this.config.get<number>('linksPageSize') || 50);
     const itemCount = source === 'links'
-      ? Math.max(displayMessageGroups.length, botItems.length ? 1 : 0)
+      ? displayMessageGroups.length
       : items.length;
     if (!itemCount) {
       if (!messageId) {
@@ -2179,14 +2545,9 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         text += '\n';
       }
     } else {
-      const chunks: string[] = [];
-      if (safePageIdx === 0 && botItems.length) {
-        chunks.push(this.formatPlainLinks(botItems));
-      }
       if ((slice as SearchMessageGroup[]).length) {
-        chunks.push(this.formatSearchMessageGroups('', slice as SearchMessageGroup[]));
+        text += this.formatSearchMessageGroups('', slice as SearchMessageGroup[]);
       }
-      text += chunks.join('\n');
     }
 
     const prevBtn = safePageIdx > 0

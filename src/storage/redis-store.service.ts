@@ -24,6 +24,10 @@ export interface StoreMatchInput {
   relatedLinks: string[];
   mediaMetadata?: { [key: string]: unknown };
   metadataQuery?: string;
+  workId?: number | string | null;
+  catalogScore?: number | null;
+  catalogTier?: string | null;
+  scannedAt?: number | null;
 }
 
 export interface StoredMatch extends StoreMatchInput {}

@@ -55,4 +55,16 @@ export class ChannelMatchEntity {
 
   @Column({ type: 'varchar', length: 256, nullable: true })
   metadata_query?: string;
+
+  @Column({ type: 'bigint', nullable: true })
+  work_id?: number | string | null;
+
+  @Column({ type: 'integer', nullable: true })
+  catalog_score?: number | null;
+
+  @Column({ type: 'varchar', length: 32, nullable: true })
+  catalog_tier?: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  scanned_at?: Date | null;
 }

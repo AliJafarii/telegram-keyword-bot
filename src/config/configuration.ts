@@ -69,6 +69,7 @@ export default () => ({
   searchCreateMaxAttempts: Number(process.env.SEARCH_CREATE_MAX_ATTEMPTS || 3),
   mtprotoInitTimeoutMs: Number(process.env.MTPROTO_INIT_TIMEOUT_MS || 30000),
   linksPageSize: Number(process.env.LINKS_PAGE_SIZE || 50),
+  linkImportTimeoutMs: Number(process.env.LINK_IMPORT_TIMEOUT_MS || 1800000),
   searchCacheTtlMs: Number(process.env.SEARCH_CACHE_TTL_MS || 7 * 24 * 60 * 60 * 1000),
   excelCrawlConcurrency: Number(process.env.EXCEL_CRAWL_CONCURRENCY || 2),
   excelCrawlMaxRuntimeMs: Number(process.env.EXCEL_CRAWL_MAX_RUNTIME_MS || 180000),

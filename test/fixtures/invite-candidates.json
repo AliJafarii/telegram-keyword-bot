@@ -1,0 +1,10 @@
+{
+  "text": "عضویت از https://t.me/+AbC_123 و https://t.me/joinchat/AbC_123 و tg://join?invite=Def-456.",
+  "bio": "کانال فیلم و سریال https://t.me/joinchat/BioHash789",
+  "expectedLinks": [
+    "https://t.me/+AbC_123",
+    "https://t.me/+Def-456",
+    "https://t.me/+BioHash789"
+  ],
+  "expectedHashes": ["AbC_123", "Def-456", "BioHash789"]
+}

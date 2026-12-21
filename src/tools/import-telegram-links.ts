@@ -1,10 +1,15 @@
+import '../imports/excel-utf8';
 import 'reflect-metadata';
 import { config as loadEnv } from 'dotenv';
 import { readFile, writeFile } from 'fs/promises';
 import { Api, TelegramClient } from 'telegram';
 import { StringSession } from 'telegram/sessions';
-import ExcelJS from 'exceljs';
-import JSZip from 'jszip';
+import { createHash } from 'crypto';
+import { createWriteStream } from 'fs';
+import { once } from 'events';
+import { join, resolve } from 'path';
+import { ImportQueue } from '../imports/import-queue';
+import { ingestSpreadsheet, ingestText } from '../imports/spreadsheet';
 import { AppDataSource } from '../database/data-source';
 import { TelegramChatEntity } from '../entities/telegram-chat.entity';
 import { TelegramInputLinkEntity } from '../entities/telegram-input-link.entity';
@@ -27,6 +32,8 @@ interface Args {
   botDelayMs?: number;
   botPollCount?: number;
   botPollIntervalMs?: number;
+  maxRuntimeMs?: number; // Accepted for CLI compatibility; never limits a durable job.
+  randomId?: bigint;
 }
 
 interface ParsedLink {
@@ -51,6 +58,17 @@ interface ProcessResult {
   inviteLink?: string;
   extractedLinks: string[];
   error?: string;
+}
+
+interface ImportPayload {
+  generatedAt: string;
+  dryRun: boolean;
+  inputLinks: number;
+  processedInputLinks: number;
+  results: ProcessResult[];
+  complete: boolean;
+  stopReason?: string;
+  elapsedMs: number;
 }
 
 interface ChatUpsertInput {
@@ -94,6 +112,7 @@ function parseArgs(): Args {
       case 'botDelayMs':
       case 'botPollCount':
       case 'botPollIntervalMs':
+      case 'maxRuntimeMs':
         out[key] = Number(value);
         break;
     }
@@ -172,64 +191,6 @@ function parseLink(rawLink: string): ParsedLink | null {
     username: username[1],
     startCommand: isBot ? (start ? `/start ${start}` : '/start') : undefined
   };
-}
-
-async function readInput(args: Args): Promise<string> {
-  if (args.text) return args.text;
-  if (!args.input) throw new Error('Usage: npm run telegram:import-links -- --input links.txt [--joinInvites true --joinPublic true --startBots true]');
-
-  if (/\.xlsx?$/i.test(args.input)) {
-    return readSpreadsheetInput(args.input);
-  }
-
-  return readFile(args.input, 'utf8');
-}
-
-function cellText(cell: ExcelJS.Cell): string {
-  const value: any = cell.value;
-  if (value && typeof value === 'object') {
-    if (typeof value.hyperlink === 'string') return [value.text, value.hyperlink].filter(Boolean).join(' ');
-    if (typeof value.text === 'string') return value.text;
-    if (Array.isArray(value.richText)) return value.richText.map((part: any) => part.text || '').join('');
-    if (value.result !== undefined) return String(value.result);
-  }
-  return String(cell.text || value || '').trim();
-}
-
-async function readSpreadsheetInput(inputPath: string): Promise<string> {
-  const content = await readFile(inputPath);
-  const values: string[] = [];
-  try {
-    const workbook = new ExcelJS.Workbook();
-    await workbook.xlsx.load(content as unknown as Parameters<ExcelJS.Xlsx['load']>[0]);
-    for (const sheet of workbook.worksheets) {
-      sheet.eachRow({ includeEmpty: false }, (row) => {
-        row.eachCell({ includeEmpty: false }, (cell) => {
-          values.push(cellText(cell));
-        });
-      });
-    }
-    return values.join('\n');
-  } catch (err) {
-    const zipText = await readXlsxZipText(content).catch(() => '');
-    const rawText = content.toString('utf8');
-    const fallbackText = [zipText, rawText].filter(Boolean).join('\n');
-    if (extractLinks(fallbackText).length) return fallbackText;
-    const message = err instanceof Error ? err.message : String(err);
-    throw new Error(`Could not read spreadsheet links from ${inputPath}: ${message}`);
-  }
-}
-
-async function readXlsxZipText(content: Buffer): Promise<string> {
-  const zip = await JSZip.loadAsync(content);
-  const parts: string[] = [];
-  const entries = Object.values(zip.files).filter((file) => (
-    !file.dir && /^xl\//i.test(file.name) && /\.(?:xml|rels)$/i.test(file.name)
-  ));
-  for (const file of entries) {
-    parts.push(await file.async('string'));
-  }
-  return parts.join('\n');
 }
 
 function chatTitle(chat: any): string | null {
@@ -569,7 +530,8 @@ async function processMessageLink(client: TelegramClient, parsed: ParsedLink, ar
   };
 }
 
-async function processBot(client: TelegramClient, parsed: ParsedLink, args: Args): Promise<ProcessResult> {
+async function processBot(client: TelegramClient, parsed: ParsedLink, args: Args, payload: any,
+  checkpoint?: (payload: any) => void): Promise<ProcessResult> {
   const extractedLinks: string[] = [];
   let status = args.startBots ? 'started' : 'stored';
   let error: string | undefined;
@@ -577,7 +539,8 @@ async function processBot(client: TelegramClient, parsed: ParsedLink, args: Args
   try {
     const peer = await invokeWithTimeout(client.getInputEntity('@' + parsed.username) as Promise<Api.TypeInputPeer>, 15000, 'bot input');
     if (args.startBots && !args.dryRun) {
-      const beforeHistory: any = await invokeWithTimeout(
+      if (payload.botBeforeTopId === undefined) {
+        const beforeHistory: any = await invokeWithTimeout(
         client.invoke(new Api.messages.GetHistory({
           peer: peer as any,
           offsetId: 0,
@@ -589,14 +552,18 @@ async function processBot(client: TelegramClient, parsed: ParsedLink, args: Args
         } as any)),
         15000,
         'bot pre-start history'
-      ).catch(() => null);
-      const beforeTopId = Number(beforeHistory?.messages?.[0]?.id || 0);
+      );
+        payload.botBeforeTopId = Number(beforeHistory?.messages?.[0]?.id || 0);
+      }
+      // Persist before sending: Telegram can accept /start even if the RPC fails.
+      checkpoint?.(payload);
+      const beforeTopId = payload.botBeforeTopId;
 
       await invokeWithTimeout(
         client.invoke(new Api.messages.SendMessage({
           peer: peer as any,
           message: parsed.startCommand || '/start',
-          randomId: BigInt(Date.now()) as any,
+          randomId: (args.randomId || BigInt(Date.now())) as any,
           noWebpage: true
         } as any)),
         15000,
@@ -666,95 +633,63 @@ async function processBot(client: TelegramClient, parsed: ParsedLink, args: Args
   };
 }
 
-async function processParsedLink(
-  client: TelegramClient,
-  parsed: ParsedLink,
-  args: Args,
-  results: ProcessResult[],
-  processed: Set<string>,
-  depth = 0
-): Promise<void> {
-  const key = parsed.canonical;
-  if (processed.has(key)) return;
-  processed.add(key);
-
-  if (parsed.type === 'invite') {
-    results.push(await processInvite(client, parsed, args));
-    return;
-  }
-  if (parsed.type === 'public_chat') {
-    results.push(await processPublicChat(client, parsed, args));
-    return;
-  }
-  if (parsed.type === 'public_message' || parsed.type === 'private_message' || parsed.type === 'private_chat') {
-    results.push(await processMessageLink(client, parsed, args));
-    return;
-  }
-  if (parsed.type !== 'bot') return;
-
-  const result = await processBot(client, parsed, args);
-  results.push(result);
-  if (depth >= 3) return;
-
-  const nestedLinks = Array.from(new Set(result.extractedLinks.map(normalizeTelegramLink)));
-  for (const nested of nestedLinks.map(parseLink).filter((item): item is ParsedLink => Boolean(item))) {
-    await processParsedLink(client, nested, args, results, processed, depth + 1);
-  }
+export async function processQueuedLink(client: TelegramClient, item: {job: string; key: string; payload: any; options: any},
+  checkpoint?: (payload: any) => void): Promise<any> {
+  const parsed = parseLink(item.payload.link);
+  if (!parsed) return {link: item.payload.link, status: 'invalid', error: 'Unsupported Telegram link', extractedLinks: []};
+  const args = {...item.options, randomId: BigInt('0x' + createHash('sha256').update(item.job + ':' + item.key).digest('hex').slice(0, 15))};
+  let result: ProcessResult;
+  if (parsed.type === 'invite') result = await processInvite(client, parsed, args);
+  else if (parsed.type === 'public_chat') result = await processPublicChat(client, parsed, args);
+  else if (parsed.type === 'bot') result = await processBot(client, parsed, args, item.payload, checkpoint);
+  else result = await processMessageLink(client, parsed, args);
+  return {...result, children: (item.payload.depth || 0) < 3 ? result.extractedLinks
+    .map(parseLink).filter((p): p is ParsedLink => Boolean(p))
+    .map(p => ({key: p.canonical, payload: {link: p.canonical, depth: (item.payload.depth || 0) + 1}})) : []};
 }
 
-async function main(): Promise<void> {
-  const args = parseArgs();
-  loadEnv({ path: args.env || process.env.ENV_FILE || '.env.production' });
-  const input = await readInput(args);
-  const parsedLinks = Array.from(new Map(
-    extractLinks(input)
-      .map(parseLink)
-      .filter((item): item is ParsedLink => Boolean(item))
-      .map((item) => [item.canonical, item])
-  ).values());
-
-  if (args.parseOnly) {
-    process.stdout.write(JSON.stringify({
-      generatedAt: new Date().toISOString(),
-      mode: 'parseOnly',
-      inputLinks: parsedLinks.length,
-      links: parsedLinks
-    }, null, 2) + '\n');
-    return;
-  }
-
+export async function createImportClient(): Promise<TelegramClient> {
   const apiId = Number(process.env.API_ID || 0);
   const apiHash = process.env.API_HASH || '';
   const sessionString = process.env.SESSION_STRING || '';
   if (!apiId || !apiHash || !sessionString) throw new Error('Missing API_ID/API_HASH/SESSION_STRING.');
-
-  await AppDataSource.initialize();
-  const client = new TelegramClient(new StringSession(sessionString), apiId, apiHash, { connectionRetries: 5 });
-  const results: ProcessResult[] = [];
-  const processedLinks = new Set<string>();
-  try {
-    await client.connect();
-    for (const parsed of parsedLinks) {
-      await processParsedLink(client, parsed, args, results, processedLinks);
-    }
-  } finally {
-    await client.disconnect().catch(() => undefined);
-    await AppDataSource.destroy().catch(() => undefined);
-  }
-
-  const payload = {
-    generatedAt: new Date().toISOString(),
-    dryRun: Boolean(args.dryRun),
-    inputLinks: parsedLinks.length,
-    results
-  };
-  const json = JSON.stringify(payload, null, 2);
-  if (args.out) await writeFile(args.out, json, 'utf8');
-  process.stdout.write(json + '\n');
+  if (!AppDataSource.isInitialized) await AppDataSource.initialize();
+  const client = new TelegramClient(new StringSession(sessionString), apiId, apiHash,
+    {connectionRetries: 3, requestRetries: 0, floodSleepThreshold: 0});
+  await client.connect();
+  return client;
 }
 
-main().catch((err) => {
-  // eslint-disable-next-line no-console
-  console.error(err);
-  process.exit(1);
+async function main(): Promise<void> {
+  const args = parseArgs();
+  loadEnv({path: args.env || process.env.ENV_FILE || '.env.production'});
+  if (!args.input && !args.text) throw new Error('Provide --input file.xlsx or --text links');
+  const root = resolve(process.env.IMPORT_DATA_DIR || 'data/imports');
+  const queue = new ImportQueue(join(root, 'queue.sqlite'));
+  const job = queue.createJob(args.parseOnly ? 'parseOnly' : 'links', 0, args);
+  try {
+    if (args.text) {
+      for (const link of extractLinks(args.text)) queue.addItem(job, link, {link, depth: 0});
+    } else if (/\.xlsx$/i.test(args.input!)) await ingestSpreadsheet(queue, job, args.input!, 'links');
+    else if (/\.xls$/i.test(args.input!)) throw new Error('Convert legacy .xls to .xlsx first, or upload it through the bot.');
+    else await ingestText(queue, job, args.input!);
+    if (args.parseOnly) {
+      const output = args.out ? createWriteStream(args.out) : process.stdout;
+      for (const row of queue.db.prepare('SELECT payload FROM items WHERE job=? ORDER BY id').iterate(job)) {
+        if (!output.write(row.payload + '\n')) await once(output, 'drain');
+      }
+      if (args.out) { (output as any).end(); await once(output, 'finish'); }
+      queue.db.prepare("UPDATE jobs SET state='parsed',notified=1 WHERE id=?").run(job);
+    } else {
+      queue.ready(job);
+      const summary = JSON.stringify({job, queued: queue.job(job).total, queue: root, note: 'The running bot resumes this durable job; maxRuntimeMs is obsolete.'});
+      if (args.out) await writeFile(args.out, summary, 'utf8');
+      process.stdout.write(summary + '\n');
+    }
+  } finally { queue.close(); }
+}
+
+if (require.main === module) main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exitCode = 1;
 });
