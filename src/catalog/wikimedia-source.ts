@@ -107,8 +107,22 @@ interface QueryResponse {
 const DEFAULT_USER_AGENT =
   "TelegramKeywordBot/1.0 (Wikimedia catalog sync; https://github.com/telegram-keyword-bot)";
 
-const WDQS_ENDPOINT = "https://query.wikidata.org/sparql";
+const DEFAULT_WDQS_ENDPOINT = "https://query.wikidata.org/sparql";
 const WIKIDATA_API_ENDPOINT = "https://www.wikidata.org/w/api.php";
+
+function resolveWdqsEndpoint(): string {
+  const configured = process.env.WIKIDATA_SPARQL_ENDPOINT?.trim();
+  if (configured && /^https?:\/\//i.test(configured)) return configured;
+  return DEFAULT_WDQS_ENDPOINT;
+}
+
+function endpointHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
 
 const DIRECT_TYPES = [
   "Q11424",
@@ -445,10 +459,17 @@ export class WikimediaSource {
       format: "json",
     });
 
-    const data = await this.fetchJson<SparqlResponse>(
-      `${WDQS_ENDPOINT}?${params.toString()}`,
-      "wdqs",
-    );
+    const endpoint = resolveWdqsEndpoint();
+    const sparqlUrl = `${endpoint}?${params.toString()}`;
+    let data: SparqlResponse;
+    try {
+      data = await this.fetchJson<SparqlResponse>(sparqlUrl, "wdqs");
+    } catch (error) {
+      const host = endpointHost(endpoint);
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes(host)) throw error;
+      throw new Error(`SPARQL query failed at ${host}: ${message}`);
+    }
 
     const bindings = data.results?.bindings ?? [];
     const byQid = new Map<string, { qid: string; number: number }>();
@@ -623,8 +644,14 @@ export class WikimediaSource {
     const numericFilter = `BIND(xsd:integer(STRAFTER(STR(?item), "entity/Q")) AS ?n)
   FILTER(?n > ${since})`;
 
+    const prefixes = `PREFIX wd: <http://www.wikidata.org/entity/>
+PREFIX wdt: <http://www.wikidata.org/prop/direct/>
+PREFIX schema: <http://schema.org/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`;
+
     if (scope === "iran") {
-      return `SELECT DISTINCT ?item ?n WHERE {
+      return `${prefixes}
+SELECT DISTINCT ?item ?n WHERE {
   ?item wdt:P495 wd:Q794 .
   VALUES ?type { ${types} }
   ?item wdt:P31 ?type .
@@ -634,13 +661,12 @@ ORDER BY ?n
 LIMIT ${limit}`;
     }
 
-    return `SELECT DISTINCT ?item ?n WHERE {
+    return `${prefixes}
+SELECT DISTINCT ?item ?n WHERE {
   VALUES ?type { ${types} }
   ?item wdt:P31 ?type .
-  ?faArticle schema:about ?item ;
-             schema:isPartOf <https://fa.wikipedia.org/> .
-  ?item rdfs:label ?faLabel .
-  FILTER(LANG(?faLabel) = "fa")
+  ?faArticle schema:about ?item .
+  FILTER(STRSTARTS(STR(?faArticle), "https://fa.wikipedia.org/"))
   ${numericFilter}
 }
 ORDER BY ?n
@@ -676,7 +702,7 @@ LIMIT ${limit}`;
                 "User-Agent": this.userAgent,
                 Accept:
                   bucket === "wdqs"
-                    ? "application/sparql-results+json, application/json"
+                    ? "application/sparql-results+json"
                     : "application/json",
               },
               signal: controller.signal,

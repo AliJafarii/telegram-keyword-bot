@@ -78,6 +78,10 @@ test('page sorts numeric QIDs, dedupes, filters since, and paginates', async () 
     'https://query.wikidata.org/sparql');
   assert.equal(params.get('format'), 'json');
   const iranQuery = params.get('query');
+  assert.match(iranQuery, /^PREFIX wd: <http:\/\/www\.wikidata\.org\/entity\/>/);
+  assert.match(iranQuery, /PREFIX wdt: <http:\/\/www\.wikidata\.org\/prop\/direct\/>/);
+  assert.match(iranQuery, /PREFIX schema: <http:\/\/schema\.org\/>/);
+  assert.match(iranQuery, /PREFIX xsd: <http:\/\/www\.w3\.org\/2001\/XMLSchema#>/);
   assert.match(iranQuery, /wdt:P495 wd:Q794/);
   assert.match(iranQuery, /FILTER\(\?n > 2\)/);
   assert.match(iranQuery, /LIMIT 2/);
@@ -85,7 +89,7 @@ test('page sorts numeric QIDs, dedupes, filters since, and paginates', async () 
   assert.equal(calls[0].init.headers['User-Agent'].includes('TelegramKeywordBot'), true);
 });
 
-test('page fa scope query filters by Persian Wikipedia article and label', async () => {
+test('page fa scope query filters by Persian Wikipedia article', async () => {
   const calls = [];
   const { source } = makeSource(async (url) => {
     calls.push(url);
@@ -101,9 +105,15 @@ test('page fa scope query filters by Persian Wikipedia article and label', async
 
   assert.deepEqual(await source.page('fa', 0, 10), ['Q5', 'Q7']);
   const query = new URL(calls[0]).searchParams.get('query');
+  assert.match(query, /^PREFIX wd: <http:\/\/www\.wikidata\.org\/entity\/>/);
+  assert.match(query, /PREFIX wdt: <http:\/\/www\.wikidata\.org\/prop\/direct\/>/);
+  assert.match(query, /PREFIX schema: <http:\/\/schema\.org\/>/);
+  assert.match(query, /PREFIX xsd: <http:\/\/www\.w3\.org\/2001\/XMLSchema#>/);
   assert.match(query, /schema:about \?item/);
-  assert.match(query, /https:\/\/fa\.wikipedia\.org\//);
-  assert.match(query, /FILTER\(LANG\(\?faLabel\) = "fa"\)/);
+  assert.match(query, /FILTER\(STRSTARTS\(STR\(\?faArticle\), "https:\/\/fa\.wikipedia\.org\/"\)\)/);
+  assert.doesNotMatch(query, /schema:isPartOf/);
+  assert.doesNotMatch(query, /rdfs:label/);
+  assert.doesNotMatch(query, /faLabel/);
   assert.doesNotMatch(query, /wdt:P495 wd:Q794/);
   assert.match(query, /LIMIT 10/);
 });
@@ -510,4 +520,52 @@ test('redirects uses English Wikipedia endpoint and throws on API error', async 
     () => errSource.redirects('en', ['X']),
     /MediaWiki API error: badtitle \(Bad title\)/
   );
+});
+
+test('page honors WIKIDATA_SPARQL_ENDPOINT override and falls back when invalid', async () => {
+  const previous = process.env.WIKIDATA_SPARQL_ENDPOINT;
+  try {
+    process.env.WIKIDATA_SPARQL_ENDPOINT = '  https://qlever.cs.uni-freiburg.de/api/wikidata  ';
+    const calls = [];
+    const { source } = makeSource(async (url, init) => {
+      calls.push({ url, init });
+      return jsonResponse(200, { results: { bindings: [] } });
+    });
+
+    assert.deepEqual(await source.page('fa', 0, 5), []);
+    const parsed = new URL(calls[0].url);
+    assert.equal(
+      parsed.origin + parsed.pathname,
+      'https://qlever.cs.uni-freiburg.de/api/wikidata'
+    );
+    assert.equal(parsed.searchParams.get('format'), 'json');
+    assert.match(parsed.searchParams.get('query'), /schema:about \?item/);
+    assert.equal(calls[0].init.headers.Accept, 'application/sparql-results+json');
+    assert.match(calls[0].init.headers['User-Agent'], /TelegramKeywordBot/);
+
+    process.env.WIKIDATA_SPARQL_ENDPOINT = 'not-a-url';
+    const fallbackCalls = [];
+    const { source: fallbackSource } = makeSource(async (url) => {
+      fallbackCalls.push(url);
+      return jsonResponse(200, { results: { bindings: [] } });
+    });
+    assert.deepEqual(await fallbackSource.page('iran', 0, 5), []);
+    const fallback = new URL(fallbackCalls[0]);
+    assert.equal(
+      fallback.origin + fallback.pathname,
+      'https://query.wikidata.org/sparql'
+    );
+
+    process.env.WIKIDATA_SPARQL_ENDPOINT = 'https://qlever.cs.uni-freiburg.de/api/wikidata';
+    const { source: errSource } = makeSource(async () => jsonResponse(400, {}), {
+      maxRetries: 0
+    });
+    await assert.rejects(
+      () => errSource.page('iran', 0, 1),
+      /qlever\.cs\.uni-freiburg\.de/
+    );
+  } finally {
+    if (previous === undefined) delete process.env.WIKIDATA_SPARQL_ENDPOINT;
+    else process.env.WIKIDATA_SPARQL_ENDPOINT = previous;
+  }
 });
