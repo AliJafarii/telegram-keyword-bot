@@ -27,7 +27,7 @@ export const INCREMENTAL_CHANNEL_POOL_MAX_CHANNELS = 4;
 export const INCREMENTAL_CHANNEL_POOL_MAX_REQUESTS = 8;
 
 const MAX_DESCRIPTION_LOOKUPS = 2;
-const POOL_SEARCH_LIMIT = 20;
+const POOL_SEARCH_LIMIT = 100;
 
 const POOL_SCAN_STOP_WORDS = new Set([
   'فیلم', 'سریال', 'انیمیشن', 'انیمه', 'کارتون', 'برنامه', 'شو', 'دانلود',
@@ -318,8 +318,7 @@ export class ChannelPoolService implements OnModuleDestroy {
         const fillParams: unknown[] = [max - selected.length];
         let sql = `SELECT ${SELECT_POOL_COLUMNS}
           FROM channel_pool
-          WHERE active = true
-            AND (cardinality(tags) = 0 OR tags && ARRAY['general']::text[])`;
+          WHERE active = true`;
         if (options?.onlyPreviouslyScanned) {
           sql += ' AND last_message_id IS NOT NULL';
         }

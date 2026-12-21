@@ -71,8 +71,7 @@ export function isGenericTitle(title: unknown): boolean {
     return PERSIAN_COMMON_WORDS.has(tokens[0]) || CURATED_PERSIAN_TITLE_WORDS.has(tokens[0]);
   }
   if (tokens.length === 2) {
-    return tokens.every((token) => PERSIAN_COMMON_WORDS.has(token))
-      || tokens.some((token) => CURATED_PERSIAN_TITLE_WORDS.has(token));
+    return tokens.every((token) => PERSIAN_COMMON_WORDS.has(token) || CURATED_PERSIAN_TITLE_WORDS.has(token));
   }
   return false;
 }

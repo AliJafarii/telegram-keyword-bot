@@ -132,7 +132,7 @@ test('channel pool selection targets animation tag first and orders by tag match
   const selected = await service.selectPoolChannels(plan, 8);
   assert.equal(selected.length, 1);
   assert.equal(selected[0].peer_id, '12345');
-  assert.deepEqual(queries[0].params[0], ['animation']);
+  assert.deepEqual(queries[0].params[0], ['animation', 'movies', 'series', 'downloads']);
   assert.match(queries[0].sql, /ORDER BY tag_match_count DESC, participants DESC NULLS LAST, priority DESC, last_scanned_at ASC NULLS FIRST, peer_id ASC/);
 });
 

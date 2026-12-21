@@ -28,8 +28,11 @@ test('curated common Persian words mark one or two token titles generic additive
     assert.equal(CURATED_PERSIAN_TITLE_WORDS.has(word) || CURATED_PERSIAN_TITLE_WORDS.has(word.replace(/آ/g, 'ا')), true, word);
     assert.equal(isGenericTitle(word), true, word);
   }
-  for (const title of ['عشق ابدی', 'خانه ای', 'سفر دور', 'جدایی سخت', 'زندگی من']) {
+  for (const title of ['خانه ای', 'سفر دور', 'جدایی سخت', 'زندگی من']) {
     assert.equal(isGenericTitle(title), true, title);
+  }
+  for (const title of ['بچه زرنگ', 'عشق ابدی']) {
+    assert.equal(isGenericTitle(title), false, title);
   }
   assert.equal(isGenericTitle('زندگی در تهران'), false);
 });

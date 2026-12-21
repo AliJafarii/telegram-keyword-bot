@@ -126,7 +126,7 @@ export function desiredPoolTags(input: {
     || kind.includes(normalizeFa('انیمه'))
     || kind.includes(normalizeFa('کارتون'))
     || TAG_RULES[0].needles.some((needle) => haystack.includes(normalizeFa(needle)));
-  if (animation) return ['animation'];
+  if (animation) return ['animation', 'movies', 'series', 'downloads'];
 
   const hasMovie = haystack.includes(normalizeFa('فیلم'))
     || haystack.includes(normalizeFa('movie'))

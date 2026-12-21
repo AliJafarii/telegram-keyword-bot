@@ -3192,6 +3192,13 @@ export class SearchService {
     if (incrementalResult) return incrementalResult;
 
     const seedChats = new Map<string, Api.TypeChat>();
+    const seedChatsById = new Map<string, Api.TypeChat>();
+    const seedGlobalMessages = new Map<string, any>();
+    const rememberSeedChat = (chat: Api.TypeChat): string | undefined => {
+      const chatId = (chat as any)?.id;
+      if (chatId !== undefined && chatId !== null) seedChatsById.set(String(chatId), chat);
+      return this.getChatKey(chat);
+    };
     await this.logStep(searchId, 'iterative_seed_start', { keyword, maxIterations, seedQueries: effectiveSeedQueries });
 
     for (const seedQuery of effectiveSeedQueries) {
@@ -3206,11 +3213,11 @@ export class SearchService {
                 abortSignal
               );
               for (const chat of byName.chats || []) {
-                const key = this.getChatKey(chat);
+                const key = rememberSeedChat(chat);
                 if (key) seedChats.set(key, chat);
               }
               for (const user of (byName as any).users || []) {
-                const key = this.getChatKey(user as Api.TypeChat);
+                const key = rememberSeedChat(user as Api.TypeChat);
                 if (key) seedChats.set(key, user as Api.TypeChat);
               }
               await this.logStep(searchId, 'iterative_seed_contacts', { query: seedQuery, count: seedChats.size });
@@ -3223,31 +3230,53 @@ export class SearchService {
           }
 
       try {
-        const global = await this.invokeWithTimeout(
-          this.client.invoke(
-            new Api.messages.SearchGlobal({
-              q: seedQuery,
-              offsetDate: 0 as any,
-              offsetPeer: new Api.InputPeerEmpty(),
-              offsetId: 0 as any,
-              limit: seedLimit,
-              filter: new Api.InputMessagesFilterEmpty()
-            } as any)
-          ),
-          20000,
-          'iterative_seed_global_search',
-          abortSignal
-        );
-        const globalAny = global as any;
-        for (const chat of globalAny.chats || []) {
-          const key = this.getChatKey(chat);
-          if (key) seedChats.set(key, chat);
+        const globalPages = plan.resolvedWork ? 3 : 1;
+        let offsetDate = 0;
+        let offsetId = 0;
+        let globalMessagesSeen = 0;
+        for (let globalPage = 0; globalPage < globalPages; globalPage++) {
+          const global = await this.invokeWithTimeout(
+            this.client.invoke(
+              new Api.messages.SearchGlobal({
+                q: seedQuery,
+                offsetDate: offsetDate as any,
+                offsetPeer: new Api.InputPeerEmpty(),
+                offsetId: offsetId as any,
+                limit: Math.min(100, seedLimit),
+                filter: new Api.InputMessagesFilterEmpty()
+              } as any)
+            ),
+            20000,
+            'iterative_seed_global_search',
+            abortSignal
+          );
+          const globalAny = global as any;
+          for (const chat of globalAny.chats || []) {
+            const key = rememberSeedChat(chat);
+            if (key) seedChats.set(key, chat);
+          }
+          for (const user of globalAny.users || []) {
+            const key = rememberSeedChat(user as Api.TypeChat);
+            if (key) seedChats.set(key, user as Api.TypeChat);
+          }
+          const pageMessages = Array.isArray(globalAny.messages) ? globalAny.messages : [];
+          for (const message of pageMessages) {
+            if (message && message.id !== undefined && message.id !== null) {
+              const peerAny = (message as any).peerId || {};
+              const peerId = peerAny.channelId ?? peerAny.chatId ?? peerAny.userId ?? '';
+              seedGlobalMessages.set(`${peerId}:${Number(message.id)}`, message);
+            }
+          }
+          globalMessagesSeen += pageMessages.length;
+          if (!pageMessages.length || pageMessages.length < Math.min(100, seedLimit)) break;
+          const lastMessage = pageMessages[pageMessages.length - 1];
+          const nextOffsetDate = Number(lastMessage?.date || 0);
+          const nextOffsetId = Number(lastMessage?.id || 0);
+          if (nextOffsetDate === offsetDate && nextOffsetId === offsetId) break;
+          offsetDate = nextOffsetDate;
+          offsetId = nextOffsetId;
         }
-        for (const user of globalAny.users || []) {
-          const key = this.getChatKey(user as Api.TypeChat);
-          if (key) seedChats.set(key, user as Api.TypeChat);
-        }
-        await this.logStep(searchId, 'iterative_seed_global', { query: seedQuery, count: seedChats.size });
+        await this.logStep(searchId, 'iterative_seed_global', { query: seedQuery, count: seedChats.size, messages: globalMessagesSeen });
       } catch (err) {
       this.rethrowDurableFailure(err);
         this.throwIfAborted(abortSignal, 'crawlKeywordIterative');
@@ -3283,6 +3312,108 @@ export class SearchService {
     let guardRejected = 0;
     let markerRejected = 0;
     const recordedHitChats = new Set<string>();
+    const storedMessageKeys = new Set<string>();
+    let globalSeedStored = 0;
+
+    for (const seedMessage of seedGlobalMessages.values()) {
+      if (messagesStored >= maxStored) break;
+      const msgAny: any = seedMessage;
+      const peerAny = msgAny.peerId || {};
+      const peerId = peerAny.channelId ?? peerAny.chatId ?? peerAny.userId;
+      const chat = peerId !== undefined && peerId !== null ? seedChatsById.get(String(peerId)) : undefined;
+      if (!chat) continue;
+      const chatType = this.classifyChatType(chat);
+      if (chatType !== 'channel' && chatType !== 'group') continue;
+      const chatKey = this.getChatKey(chat) || String(peerId);
+      const messageKey = `${chatKey}:${Number(msgAny.id)}`;
+      if (storedMessageKeys.has(messageKey)) continue;
+      const text = String(msgAny.message || '');
+      const mediaMetadata = this.extractMediaMetadata(msgAny);
+      const metadataText = this.mediaMetadataToText(mediaMetadata);
+      let textCatalogMatch: ReturnType<typeof catalogMatchScore> | null = null;
+      let metadataCatalogMatch: ReturnType<typeof catalogMatchScore> | null = null;
+      const mediaMatchFields = catalogMatchFieldsFromMediaMetadata(mediaMetadata);
+      const textKeywordMatch = plan.resolvedWork
+        ? Boolean(textCatalogMatch = catalogMatchScore(text, plan)) && textCatalogMatch!.score > 0
+        : this.messageContainsAnyKeyword(text, keywordTermSets);
+      const metadataKeywordMatch = metadataExpansion && (
+        plan.resolvedWork
+          ? (mediaMatchFields.length > 0 && Boolean(metadataCatalogMatch = catalogMatchScoreForFields(mediaMatchFields, plan)) && metadataCatalogMatch!.score > 0)
+          : this.messageContainsAnyKeyword(metadataText, keywordTermSets)
+      );
+      const messageKeywordMatch = textKeywordMatch || metadataKeywordMatch;
+      if (!messageKeywordMatch) continue;
+      if (plan.resolvedWork) {
+        const specificity = evaluateTitleSpecificity(plan.resolvedWork, text);
+        if (!specificity.passes) {
+          if (specificity.rejectionReason === 'marker') markerRejected += 1;
+          else guardRejected += 1;
+          continue;
+        }
+      }
+      const activeCatalogMatch = plan.resolvedWork
+        ? ((textCatalogMatch && textCatalogMatch.score > 0 ? textCatalogMatch : metadataCatalogMatch))
+        : null;
+      const chatUsername = this.getChatUsername(chat);
+      const chatTitle = this.getChatTitle(chat);
+      const chatChannelLink = this.buildChannelLink(chat);
+      const selfPublicLink = chatUsername
+        ? this.canonicalizeTelegramLink(`https://t.me/${chatUsername}`)
+        : null;
+      const messageLink = this.buildMessageLink(chat, msgAny.id);
+      const links = this.collectTelegramLinks(text, msgAny.entities || [], msgAny.replyMarkup);
+      const filteredLinks = links.filter((normalized) => !selfPublicLink || normalized !== selfPublicLink);
+      const videoCaptionMatch = allowVideoCaptionWithoutLink && this.isVideoOrClipMessage(msgAny);
+      const metadataMediaMatch = metadataKeywordMatch && Boolean(mediaMetadata);
+      if (!filteredLinks.length && !videoCaptionMatch && !metadataMediaMatch) continue;
+      for (const normalized of filteredLinks) {
+        discoveredLinks.add(normalized);
+        if (this.isInviteLink(normalized)) discoveredInvites.add(normalized);
+      }
+      const matchReason: 'keyword_hyperlink' | 'keyword_video' | 'keyword_metadata' = filteredLinks.length
+        ? 'keyword_hyperlink'
+        : metadataMediaMatch
+          ? 'keyword_metadata'
+          : 'keyword_video';
+      try {
+        await this.redisStore.upsertMatch({
+          searchRef,
+          searchId: searchId > 0 ? searchId : undefined,
+          keyword,
+          channelKey: chatKey,
+          channelType: chatType,
+          channelLink: chatChannelLink,
+          messageId: msgAny.id,
+          messageLink,
+          messageText: text,
+          messageDate: Number(msgAny.date || 0) * 1000,
+          matchReason,
+          iterationNo: 1,
+          discoveredViaLink: 'global_search',
+          discoveredFromMessageLink: messageLink,
+          discoveredFromChannel: chatTitle || chatChannelLink || chatKey,
+          relatedLinks: filteredLinks,
+          mediaMetadata,
+          metadataQuery: metadataKeywordMatch ? keyword : undefined,
+          workId: plan.resolvedWork?.id ?? null,
+          catalogScore: activeCatalogMatch?.score ?? null,
+          catalogTier: activeCatalogMatch?.tier ?? null,
+          scannedAt: Date.now()
+        });
+      } catch (err) {
+        this.rethrowDurableFailure(err);
+        const message = err instanceof Error ? err.message : String(err);
+        this.logger.warn('Redis store upsertMatch failed for global seed', { searchRef, chat: chatKey, error: message });
+      }
+      storedMessageKeys.add(messageKey);
+      if (messageLink) clientLinks.add(messageLink);
+      messagesStored += 1;
+      globalSeedStored += 1;
+      if (messageKeywordMatch) verifiedMatches += 1;
+    }
+    if (globalSeedStored > 0) {
+      await this.logStep(searchId, 'iterative_global_seed_matches', { stored: globalSeedStored });
+    }
 
     if (options?.quick) {
       await this.logStep(searchId, 'iterative_quick_done', { links: discoveredLinks.size, chats: seedChats.size });
@@ -3665,6 +3796,8 @@ export class SearchService {
 
           for (const msg of msgs) {
             const msgAny = msg as any;
+            const historyMessageKey = `${chatKey}:${Number(msgAny.id)}`;
+            if (storedMessageKeys.has(historyMessageKey)) continue;
             const text = String(msgAny.message || '');
             const mediaMetadata = this.extractMediaMetadata(msgAny);
             const metadataText = this.mediaMetadataToText(mediaMetadata);
@@ -3825,6 +3958,7 @@ export class SearchService {
               clientLinks.add(messageLink);
             }
 
+            storedMessageKeys.add(historyMessageKey);
             messagesStored += 1;
             if (messageKeywordMatch) verifiedMatches += 1;
             if (messagesStored >= maxStored) break;
